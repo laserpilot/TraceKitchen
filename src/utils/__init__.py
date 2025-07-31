@@ -1,0 +1,1 @@
+"""Utility functions for path manipulation and SVG export."""

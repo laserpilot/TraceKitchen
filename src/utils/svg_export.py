@@ -1,0 +1,222 @@
+"""SVG export utilities for pen plotter optimization."""
+
+from typing import List, Tuple, Dict, Any, Optional
+import svgwrite
+from svgwrite import Drawing
+import numpy as np
+
+
+class SVGExporter:
+    """Handles SVG file generation optimized for pen plotters."""
+    
+    def __init__(self, width: float = 210, height: float = 297, units: str = "mm"):
+        """Initialize SVG exporter.
+        
+        Args:
+            width: Canvas width in specified units
+            height: Canvas height in specified units  
+            units: Units for dimensions ("mm", "px", "in")
+        """
+        self.width = width
+        self.height = height
+        self.units = units
+    
+    def export_paths(self, 
+                    paths: List[List[Tuple[float, float]]], 
+                    filename: str,
+                    stroke_width: float = 0.5,
+                    stroke_color: str = "black",
+                    canvas_size: Optional[Tuple[float, float]] = None) -> None:
+        """Export paths to SVG file.
+        
+        Args:
+            paths: List of paths, each path is list of (x, y) coordinates
+            filename: Output SVG filename
+            stroke_width: Line width in mm
+            stroke_color: Stroke color
+            canvas_size: Optional (width, height) override for canvas
+        """
+        if canvas_size:
+            width, height = canvas_size
+        else:
+            width, height = self.width, self.height
+        
+        # Create SVG drawing
+        dwg = svgwrite.Drawing(
+            filename,
+            size=(f"{width}{self.units}", f"{height}{self.units}"),
+            viewBox=f"0 0 {width} {height}"
+        )
+        
+        # Add title and description for pen plotters (if supported)
+        try:
+            dwg.add(dwg.title("OptiTrace - Pen Plotter Paths"))
+            dwg.add(dwg.desc("Vectorized paths optimized for single-stroke pen plotting"))
+        except AttributeError:
+            # Some versions of svgwrite may not support title/desc
+            pass
+        
+        # Create main group for paths
+        path_group = dwg.g(id="paths")
+        path_group.attribs["fill"] = "none"
+        path_group.attribs["stroke"] = stroke_color
+        path_group.attribs["stroke-width"] = f"{stroke_width}mm"
+        path_group.attribs["stroke-linecap"] = "round"
+        path_group.attribs["stroke-linejoin"] = "round"
+        
+        # Add each path
+        for i, path in enumerate(paths):
+            if len(path) < 2:
+                continue
+                
+            # Convert path to SVG path string
+            path_string = self._path_to_svg_string(path)
+            
+            # Create path element
+            svg_path = dwg.path(
+                d=path_string,
+                id=f"path_{i}",
+                **{"class": "plotter-path"}
+            )
+            
+            path_group.add(svg_path)
+        
+        dwg.add(path_group)
+        dwg.save()
+    
+    def export_grouped_paths(self,
+                           grouped_paths: Dict[str, List[List[Tuple[float, float]]]],
+                           filename: str,
+                           colors: Optional[Dict[str, str]] = None,
+                           stroke_widths: Optional[Dict[str, float]] = None) -> None:
+        """Export paths grouped by categories (e.g., stroke weights).
+        
+        Args:
+            grouped_paths: Dictionary mapping group names to path lists
+            filename: Output SVG filename
+            colors: Optional color mapping for each group
+            stroke_widths: Optional stroke width mapping for each group
+        """
+        dwg = svgwrite.Drawing(
+            filename,
+            size=(f"{self.width}{self.units}", f"{self.height}{self.units}"),
+            viewBox=f"0 0 {self.width} {self.height}"
+        )
+        
+        # Default colors and stroke widths
+        default_colors = ["black", "blue", "red", "green", "purple", "orange"]
+        default_widths = [0.3, 0.5, 0.7, 1.0]
+        
+        try:
+            dwg.add(dwg.title("OptiTrace - Multi-Pen Paths"))
+            dwg.add(dwg.desc("Grouped paths for multi-pen plotting"))
+        except AttributeError:
+            pass
+        
+        # Create group for each category
+        for i, (group_name, paths) in enumerate(grouped_paths.items()):
+            # Determine color and stroke width
+            color = colors.get(group_name, default_colors[i % len(default_colors)]) if colors else default_colors[i % len(default_colors)]
+            stroke_width = stroke_widths.get(group_name, default_widths[i % len(default_widths)]) if stroke_widths else default_widths[i % len(default_widths)]
+            
+            # Create group
+            group = dwg.g(id=f"group_{group_name}")
+            group.attribs["fill"] = "none"
+            group.attribs["stroke"] = color
+            group.attribs["stroke-width"] = f"{stroke_width}mm"
+            group.attribs["stroke-linecap"] = "round"
+            group.attribs["stroke-linejoin"] = "round"
+            
+            # Add paths to group
+            for j, path in enumerate(paths):
+                if len(path) < 2:
+                    continue
+                    
+                path_string = self._path_to_svg_string(path)
+                svg_path = dwg.path(
+                    d=path_string,
+                    id=f"{group_name}_path_{j}",
+                    **{"class": f"plotter-{group_name}"}
+                )
+                group.add(svg_path)
+            
+            dwg.add(group)
+        
+        dwg.save()
+    
+    def _path_to_svg_string(self, path: List[Tuple[float, float]]) -> str:
+        """Convert coordinate path to SVG path string.
+        
+        Args:
+            path: List of (x, y) coordinates
+            
+        Returns:
+            SVG path string
+        """
+        if not path:
+            return ""
+        
+        # Start with move command
+        path_parts = [f"M {path[0][0]:.3f},{path[0][1]:.3f}"]
+        
+        # Add line commands for remaining points
+        for x, y in path[1:]:
+            path_parts.append(f"L {x:.3f},{y:.3f}")
+        
+        return " ".join(path_parts)
+    
+    def get_path_stats(self, paths: List[List[Tuple[float, float]]]) -> Dict[str, Any]:
+        """Get statistics about the paths for optimization.
+        
+        Args:
+            paths: List of paths
+            
+        Returns:
+            Dictionary with path statistics
+        """
+        if not paths:
+            return {
+                "total_paths": 0,
+                "total_points": 0,
+                "total_length": 0.0,
+                "avg_path_length": 0.0,
+                "bbox": (0, 0, 0, 0)
+            }
+        
+        total_paths = len(paths)
+        total_points = sum(len(path) for path in paths)
+        total_length = 0.0
+        
+        all_x = []
+        all_y = []
+        
+        # Calculate total length and collect coordinates
+        for path in paths:
+            if len(path) < 2:
+                continue
+                
+            path_length = 0.0
+            for i in range(1, len(path)):
+                dx = path[i][0] - path[i-1][0]
+                dy = path[i][1] - path[i-1][1]
+                path_length += np.sqrt(dx*dx + dy*dy)
+            
+            total_length += path_length
+            
+            for x, y in path:
+                all_x.append(x)
+                all_y.append(y)
+        
+        # Calculate bounding box
+        if all_x and all_y:
+            bbox = (min(all_x), min(all_y), max(all_x), max(all_y))
+        else:
+            bbox = (0, 0, 0, 0)
+        
+        return {
+            "total_paths": total_paths,
+            "total_points": total_points,
+            "total_length": total_length,
+            "avg_path_length": total_length / total_paths if total_paths > 0 else 0.0,
+            "bbox": bbox
+        }
