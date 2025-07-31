@@ -69,7 +69,7 @@ def interactive_tracing_page():
         
         with col1:
             st.subheader("Original Image")
-            st.image(image, caption="Uploaded Image", use_column_width=True)
+            st.image(image, caption="Uploaded Image", use_container_width=True)
             st.info(f"Size: {image.size[0]} × {image.size[1]} pixels")
         
         with col2:
@@ -82,9 +82,46 @@ def interactive_tracing_page():
             
             selected_engine = st.selectbox("Tracing Engine:", engine_options)
             
+            # Artboard Settings
+            with st.expander("📐 Artboard Settings", expanded=True):
+                artboard_presets = {
+                    "A3 Landscape (420×297mm)": (420, 297),
+                    "A4 Portrait (210×297mm)": (210, 297), 
+                    "A4 Landscape (297×210mm)": (297, 210),
+                    "A3 Portrait (297×420mm)": (297, 420),
+                    "Custom": None
+                }
+                
+                preset_choice = st.selectbox("Artboard Preset:", list(artboard_presets.keys()))
+                
+                if preset_choice == "Custom":
+                    col_w, col_h = st.columns(2)
+                    with col_w:
+                        canvas_width = st.number_input("Width (mm):", value=420, min_value=50, max_value=1000)
+                    with col_h:
+                        canvas_height = st.number_input("Height (mm):", value=297, min_value=50, max_value=1000)
+                else:
+                    canvas_width, canvas_height = artboard_presets[preset_choice]
+                    st.info(f"Artboard: {canvas_width}mm × {canvas_height}mm")
+                
+                stroke_width = st.number_input("Stroke Width (mm):", value=0.5, min_value=0.1, max_value=5.0, step=0.1)
+                
+                # Scaling options
+                scaling_mode = st.selectbox(
+                    "Scaling Mode:",
+                    ["Fit to artboard (maintain aspect)", "Fill artboard (may crop)", "Center without scaling"],
+                    help="How to fit the traced paths to the artboard"
+                )
+            
             # Parameters
             with st.expander("⚙️ Engine Parameters", expanded=True):
                 params = get_engine_parameters(selected_engine)
+                
+                # Add artboard settings to params
+                params['canvas_width'] = canvas_width
+                params['canvas_height'] = canvas_height
+                params['stroke_width'] = stroke_width
+                params['scaling_mode'] = scaling_mode
             
             # Trace button
             if st.button("🚀 Trace Image", type="primary"):
@@ -99,10 +136,28 @@ def interactive_tracing_page():
                     # Display metrics
                     display_simple_metrics(metrics)
                     
-                    # Display SVG preview (as raw SVG)
+                    # Display SVG preview with better rendering
                     if svg_content:
                         st.subheader("SVG Preview")
-                        st.components.v1.html(svg_content, height=400)
+                        
+                        # Create a more reliable preview
+                        preview_html = f"""
+                        <div style="border: 1px solid #ddd; padding: 10px; background: white; text-align: center;">
+                            {svg_content}
+                        </div>
+                        """
+                        st.components.v1.html(preview_html, height=500, scrolling=True)
+                        
+                        # Alternative: Show as image if SVG rendering fails
+                        try:
+                            import base64
+                            svg_bytes = svg_content.encode('utf-8')
+                            svg_b64 = base64.b64encode(svg_bytes).decode('utf-8')
+                            
+                            st.markdown("**Alternative Preview:**")
+                            st.markdown(f'<img src="data:image/svg+xml;base64,{svg_b64}" style="max-width: 100%; border: 1px solid #ddd;">', unsafe_allow_html=True)
+                        except Exception as e:
+                            st.warning(f"SVG preview may not display correctly. Download the SVG to view properly.")
                     
                     # Export options
                     export_section(svg_content, traced_paths, metrics)
@@ -222,8 +277,20 @@ def trace_image(image_array, engine_name, params):
                 'efficiency': 0
             }
         
-        # Generate SVG
-        svg_content = generate_svg(paths)
+        # Generate SVG with artboard settings
+        scaling_mode_map = {
+            'Fit to artboard (maintain aspect)': 'fit',
+            'Fill artboard (may crop)': 'fill', 
+            'Center without scaling': 'center'
+        }
+        
+        svg_content = generate_svg(
+            paths,
+            canvas_width=params.get('canvas_width', 420),
+            canvas_height=params.get('canvas_height', 297), 
+            stroke_width=params.get('stroke_width', 0.5),
+            scaling_mode=scaling_mode_map.get(params.get('scaling_mode', 'Fit to artboard (maintain aspect)'), 'fit')
+        )
         
         return paths, metrics, svg_content
         
@@ -251,23 +318,39 @@ def create_engine(engine_name, params):
             douglas_peucker_epsilon=params.get('douglas_peucker_epsilon', 2.0)
         )
     elif engine_name == "Potrace" and POTRACE_AVAILABLE:
-        return PotraceEngine(
-            turnpolicy=params.get('turnpolicy', 'minority'),
-            turdsize=params.get('turdsize', 2)
-        )
+        try:
+            return PotraceEngine(
+                turnpolicy=params.get('turnpolicy', 'minority'),
+                turdsize=params.get('turdsize', 2)
+            )
+        except Exception as e:
+            st.error(f"Potrace engine error: {e}")
+            st.info("Falling back to Centerline engine")
+            return CenterlineEngine()
     else:
         return CenterlineEngine()
 
-def generate_svg(paths):
-    """Generate SVG content from paths."""
+def generate_svg(paths, canvas_width=420, canvas_height=297, stroke_width=0.5, scaling_mode="Fit to artboard (maintain aspect)"):
+    """Generate SVG content from paths with proper artboard sizing."""
     if not paths:
         return ""
     
-    # Create temporary SVG
-    exporter = SVGExporter(width=210, height=297)
+    # Create SVG exporter with specified artboard size
+    exporter = SVGExporter(width=canvas_width, height=canvas_height)
     
     with tempfile.NamedTemporaryFile(mode='w', suffix='.svg', delete=False) as tmp:
-        exporter.export_paths(paths, tmp.name)
+        # Export with scaling and stroke width
+        try:
+            exporter.export_paths(
+                paths, 
+                tmp.name, 
+                stroke_width=stroke_width,
+                scaling_mode=scaling_mode
+            )
+        except TypeError:
+            # Fallback if SVGExporter doesn't support scaling_mode parameter
+            exporter.export_paths(paths, tmp.name, stroke_width=stroke_width)
+        
         tmp_path = tmp.name
     
     # Read SVG content
@@ -276,7 +359,8 @@ def generate_svg(paths):
             svg_content = f.read()
         Path(tmp_path).unlink()  # Clean up
         return svg_content
-    except Exception:
+    except Exception as e:
+        st.error(f"Error generating SVG: {e}")
         return ""
 
 def display_simple_metrics(metrics):
@@ -315,13 +399,22 @@ def export_section(svg_content, paths, metrics):
         col1, col2, col3 = st.columns(3)
         
         with col1:
-            # SVG download
+            # SVG download with artboard info
+            canvas_w = st.session_state.get('canvas_width', 420)
+            canvas_h = st.session_state.get('canvas_height', 297)
+            filename = f"traced_image_{int(canvas_w)}x{int(canvas_h)}mm.svg"
             st.download_button(
                 label="📄 Download SVG",
                 data=svg_content,
-                file_name="traced_image.svg",
+                file_name=filename,
                 mime="image/svg+xml"
             )
+            
+            # Show SVG info
+            if svg_content:
+                svg_size = len(svg_content)
+                st.caption(f"File size: {svg_size:,} bytes")
+                st.caption(f"Artboard: {int(canvas_w)}mm × {int(canvas_h)}mm")
         
         with col2:
             # Metrics CSV download

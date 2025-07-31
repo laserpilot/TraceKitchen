@@ -26,8 +26,9 @@ class SVGExporter:
                     filename: str,
                     stroke_width: float = 0.5,
                     stroke_color: str = "black",
-                    canvas_size: Optional[Tuple[float, float]] = None) -> None:
-        """Export paths to SVG file.
+                    canvas_size: Optional[Tuple[float, float]] = None,
+                    scaling_mode: str = "fit") -> None:
+        """Export paths to SVG file with proper artboard scaling.
         
         Args:
             paths: List of paths, each path is list of (x, y) coordinates
@@ -35,11 +36,16 @@ class SVGExporter:
             stroke_width: Line width in mm
             stroke_color: Stroke color
             canvas_size: Optional (width, height) override for canvas
+            scaling_mode: How to scale paths ('fit', 'fill', 'center')
         """
         if canvas_size:
             width, height = canvas_size
         else:
             width, height = self.width, self.height
+        
+        # Scale paths to fit artboard
+        if paths:
+            paths = self._scale_paths_to_artboard(paths, width, height, scaling_mode)
         
         # Create SVG drawing
         dwg = svgwrite.Drawing(
@@ -285,3 +291,86 @@ class SVGExporter:
                 stroke_widths[group_name] = pen_sizes[-1]
         
         return stroke_widths
+    
+    def _scale_paths_to_artboard(self, 
+                                paths: List[List[Tuple[float, float]]], 
+                                artboard_width: float, 
+                                artboard_height: float,
+                                scaling_mode: str = "fit") -> List[List[Tuple[float, float]]]:
+        """Scale paths to fit within the artboard bounds.
+        
+        Args:
+            paths: List of paths to scale
+            artboard_width: Target artboard width
+            artboard_height: Target artboard height  
+            scaling_mode: How to scale ('fit', 'fill', 'center')
+            
+        Returns:
+            Scaled paths
+        """
+        if not paths:
+            return paths
+        
+        # Find bounding box of all paths
+        all_x = []
+        all_y = []
+        
+        for path in paths:
+            for x, y in path:
+                all_x.append(x)
+                all_y.append(y)
+        
+        if not all_x or not all_y:
+            return paths
+        
+        min_x, max_x = min(all_x), max(all_x)
+        min_y, max_y = min(all_y), max(all_y)
+        
+        content_width = max_x - min_x
+        content_height = max_y - min_y
+        
+        if content_width == 0 or content_height == 0:
+            return paths
+        
+        # Apply scaling based on mode
+        if scaling_mode.lower().startswith("fit"):
+            # Fit to artboard maintaining aspect ratio
+            scale_x = artboard_width / content_width
+            scale_y = artboard_height / content_height
+            scale = min(scale_x, scale_y)  # Use smaller scale to fit completely
+            
+            # Center the scaled content
+            scaled_width = content_width * scale
+            scaled_height = content_height * scale
+            offset_x = (artboard_width - scaled_width) / 2
+            offset_y = (artboard_height - scaled_height) / 2
+            
+        elif scaling_mode.lower().startswith("fill"):
+            # Fill artboard, may crop content
+            scale_x = artboard_width / content_width
+            scale_y = artboard_height / content_height
+            scale = max(scale_x, scale_y)  # Use larger scale to fill completely
+            
+            # Center the scaled content (may extend beyond artboard)
+            scaled_width = content_width * scale
+            scaled_height = content_height * scale
+            offset_x = (artboard_width - scaled_width) / 2
+            offset_y = (artboard_height - scaled_height) / 2
+            
+        else:  # center without scaling
+            scale = 1.0
+            offset_x = (artboard_width - content_width) / 2
+            offset_y = (artboard_height - content_height) / 2
+        
+        # Apply transformation to all paths
+        scaled_paths = []
+        for path in paths:
+            scaled_path = []
+            for x, y in path:
+                # Translate to origin, scale, then translate to final position
+                new_x = (x - min_x) * scale + offset_x
+                new_y = (y - min_y) * scale + offset_y
+                scaled_path.append((new_x, new_y))
+            scaled_paths.append(scaled_path)
+        
+        return scaled_paths
