@@ -391,9 +391,44 @@ def suggest(input_path):
         sys.exit(1)
 
 
+@cli.command()
+def web():
+    """Launch the interactive web interface."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    
+    # Get path to web app
+    webapp_path = Path(__file__).parent / "web_app.py"
+    
+    if not webapp_path.exists():
+        click.echo("Error: Web app not found", err=True)
+        sys.exit(1)
+    
+    click.echo("🎨 Starting OptiTrace Web Interface...")
+    click.echo("📱 Opening in your default browser...")
+    click.echo("🔧 Use Ctrl+C to stop the server")
+    click.echo("-" * 50)
+    
+    try:
+        subprocess.run([
+            sys.executable, "-m", "streamlit", "run", 
+            str(webapp_path),
+            "--server.port", "8501",
+            "--server.address", "localhost",
+            "--browser.gatherUsageStats", "false"
+        ])
+    except KeyboardInterrupt:
+        click.echo("\n👋 OptiTrace web interface stopped.")
+    except Exception as e:
+        click.echo(f"Error launching web app: {e}", err=True)
+        sys.exit(1)
+
+
 cli.add_command(trace)
 cli.add_command(compare)
 cli.add_command(suggest)
+cli.add_command(web)
 
 if __name__ == '__main__':
     cli()
