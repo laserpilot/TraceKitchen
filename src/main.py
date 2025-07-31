@@ -8,15 +8,24 @@ import json
 from preprocessing.image_prep import ImagePreprocessor
 from engines.centerline import CenterlineEngine
 from engines.weighted_centerline import WeightedCenterlineEngine
+from engines.contour import ContourEngine
+from engines.hybrid import HybridEngine
 from utils.svg_export import SVGExporter
+from utils.engine_comparison import EngineComparator
+
+try:
+    from engines.potrace import PotraceEngine
+    POTRACE_AVAILABLE = True
+except ImportError:
+    POTRACE_AVAILABLE = False
 
 
 @click.command()
 @click.argument('input_path', type=click.Path(exists=True, path_type=Path))
 @click.option('--output', '-o', type=click.Path(path_type=Path), 
               help='Output SVG file path (default: input_name.svg)')
-@click.option('--engine', '-e', default='centerline', 
-              type=click.Choice(['centerline', 'weighted']),
+@click.option('--engine', '-e', default='hybrid', 
+              type=click.Choice(['centerline', 'weighted', 'contour', 'potrace', 'hybrid']),
               help='Tracing engine to use')
 @click.option('--threshold', '-t', default=127, type=int,
               help='Binary threshold (0-255)')
@@ -114,6 +123,28 @@ def trace(input_path, output, engine, threshold, invert, smoothing,
                 smoothing_sigma=smoothing,
                 min_path_length=min_length,
                 douglas_peucker_epsilon=simplify
+            )
+        elif engine == 'contour':
+            tracing_engine = ContourEngine(
+                smoothing_sigma=smoothing,
+                douglas_peucker_epsilon=simplify
+            )
+        elif engine == 'potrace':
+            if not POTRACE_AVAILABLE:
+                click.echo("Error: Potrace engine not available. Install pypotrace or system potrace binary.", err=True)
+                sys.exit(1)
+            tracing_engine = PotraceEngine()
+        elif engine == 'hybrid':
+            tracing_engine = HybridEngine(
+                centerline_config={
+                    'smoothing_sigma': smoothing,
+                    'min_path_length': min_length,
+                    'douglas_peucker_epsilon': simplify
+                },
+                contour_config={
+                    'smoothing_sigma': smoothing,
+                    'douglas_peucker_epsilon': simplify
+                }
             )
         else:
             raise ValueError(f"Unknown engine: {engine}")
@@ -242,34 +273,127 @@ def engines():
     """List available tracing engines and their configurations."""
     click.echo("Available Tracing Engines:\n")
     
-    # Centerline engine
-    centerline = CenterlineEngine()
-    config = centerline.get_default_config()
-    info = centerline.get_engine_info()
+    # Define engines to show
+    engine_classes = [
+        CenterlineEngine,
+        WeightedCenterlineEngine,
+        ContourEngine,
+        HybridEngine
+    ]
     
-    click.echo(f"• {info['name']}")
-    click.echo(f"  Description: Converts thick lines to centerline vectors using skeletonization")
-    click.echo(f"  Version: {info['version']}")
-    click.echo("  Default Configuration:")
-    for key, value in config.items():
-        click.echo(f"    {key}: {value}")
-    click.echo()
+    # Add Potrace if available
+    if POTRACE_AVAILABLE:
+        engine_classes.append(PotraceEngine)
     
-    # Weighted centerline engine
-    weighted = WeightedCenterlineEngine()
-    config = weighted.get_default_config()
-    info = weighted.get_engine_info()
+    for engine_class in engine_classes:
+        try:
+            engine = engine_class()
+            config = engine.get_default_config()
+            info = engine.get_engine_info()
+            
+            click.echo(f"• {info['name']}")
+            click.echo(f"  Description: {info['description']}")
+            click.echo(f"  Version: {info['version']}")
+            
+            # Show a subset of config for readability
+            important_keys = ['smoothing_sigma', 'min_path_length', 'douglas_peucker_epsilon', 
+                            'enable_stroke_analysis', 'selection_mode', 'contour_mode']
+            relevant_config = {k: v for k, v in config.items() if k in important_keys}
+            
+            if relevant_config:
+                click.echo("  Key Configuration:")
+                for key, value in relevant_config.items():
+                    click.echo(f"    {key}: {value}")
+            click.echo()
+            
+        except Exception as e:
+            click.echo(f"• {engine_class.__name__} (Error: {e})")
+            click.echo()
     
-    click.echo(f"• {info['name']}")
-    click.echo(f"  Description: {info['description']}")
-    click.echo(f"  Version: {info['version']}")
-    click.echo("  Default Configuration:")
-    for key, value in config.items():
-        click.echo(f"    {key}: {value}")
-    click.echo()
+    if not POTRACE_AVAILABLE:
+        click.echo("Note: Potrace engine not available. Install pypotrace for additional tracing options.")
+
+
+@cli.command()
+@click.argument('input_path', type=click.Path(exists=True, path_type=Path))
+@click.option('--verbose', '-v', is_flag=True, help='Show detailed comparison results')
+def compare(input_path, verbose):
+    """Compare all available tracing engines on an image."""
+    try:
+        click.echo(f"Comparing engines on: {input_path}")
+        
+        # Load and preprocess image
+        preprocessor = ImagePreprocessor()
+        image = preprocessor.load_image(str(input_path))
+        binary_image = preprocessor.prepare_for_tracing(image, invert=True)
+        
+        # Create hybrid engine for comparison
+        hybrid_engine = HybridEngine()
+        
+        # Perform comparison
+        comparison_results = hybrid_engine.compare_all_engines(binary_image)
+        
+        if verbose:
+            click.echo("\n" + comparison_results["report"])
+        else:
+            # Show summary
+            metrics = comparison_results["engine_metrics"]
+            if metrics:
+                click.echo("\nEngine Performance Summary:")
+                sorted_engines = sorted(metrics.items(), 
+                                      key=lambda x: (x[1].smoothness_score + 1/(1+x[1].efficiency_score))/2, 
+                                      reverse=True)
+                
+                for i, (name, m) in enumerate(sorted_engines):
+                    rank = "🏆" if i == 0 else f"{i+1}."
+                    click.echo(f"  {rank} {name}: {m.num_paths} paths, {m.processing_time:.3f}s, efficiency {m.efficiency_score:.2f}")
+                
+                click.echo(f"\nRecommended: {sorted_engines[0][0]}")
+            
+            analysis = comparison_results["image_analysis"]
+            click.echo(f"Image type: {analysis['image_type']}")
+        
+    except Exception as e:
+        click.echo(f"Error: {str(e)}", err=True)
+        sys.exit(1)
+
+
+@cli.command()
+@click.argument('input_path', type=click.Path(exists=True, path_type=Path))
+def suggest(input_path):
+    """Suggest the best tracing engine for an image."""
+    try:
+        click.echo(f"Analyzing: {input_path}")
+        
+        # Load and preprocess image
+        preprocessor = ImagePreprocessor()
+        image = preprocessor.load_image(str(input_path))
+        binary_image = preprocessor.prepare_for_tracing(image, invert=True)
+        
+        # Get suggestion
+        hybrid_engine = HybridEngine()
+        suggestion = hybrid_engine.suggest_best_engine(binary_image)
+        
+        click.echo(f"\n🎯 Recommended Engine: {suggestion['recommended_engine']}")
+        click.echo(f"📊 Image Type: {suggestion['image_type']}")
+        click.echo(f"💡 Reasoning: {suggestion['reasoning']}")
+        
+        if suggestion['alternatives']:
+            click.echo(f"🔄 Alternatives: {', '.join(suggestion['alternatives'])}")
+        
+        stats = suggestion['image_stats']
+        click.echo(f"\n📈 Image Statistics:")
+        click.echo(f"  Components: {stats['components']}")
+        click.echo(f"  Foreground ratio: {stats['foreground_ratio']:.1%}")
+        
+    except Exception as e:
+        click.echo(f"Error: {str(e)}", err=True)
+        sys.exit(1)
 
 
 cli.add_command(trace)
+cli.add_command(compare)
+cli.add_command(suggest)
 
 if __name__ == '__main__':
     cli()
