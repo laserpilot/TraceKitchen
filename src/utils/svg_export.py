@@ -88,7 +88,8 @@ class SVGExporter:
                            grouped_paths: Dict[str, List[List[Tuple[float, float]]]],
                            filename: str,
                            colors: Optional[Dict[str, str]] = None,
-                           stroke_widths: Optional[Dict[str, float]] = None) -> None:
+                           stroke_widths: Optional[Dict[str, float]] = None,
+                           stroke_analysis: Optional[Dict[str, Any]] = None) -> None:
         """Export paths grouped by categories (e.g., stroke weights).
         
         Args:
@@ -96,6 +97,7 @@ class SVGExporter:
             filename: Output SVG filename
             colors: Optional color mapping for each group
             stroke_widths: Optional stroke width mapping for each group
+            stroke_analysis: Optional stroke analysis results for metadata
         """
         dwg = svgwrite.Drawing(
             filename,
@@ -106,6 +108,13 @@ class SVGExporter:
         # Default colors and stroke widths
         default_colors = ["black", "blue", "red", "green", "purple", "orange"]
         default_widths = [0.3, 0.5, 0.7, 1.0]
+        
+        # If stroke analysis is provided, use intelligent stroke width assignment
+        if stroke_analysis and not stroke_widths:
+            stroke_widths = self._assign_stroke_widths_from_analysis(
+                grouped_paths, stroke_analysis)
+        elif not stroke_widths:
+            stroke_widths = {}
         
         try:
             dwg.add(dwg.title("OptiTrace - Multi-Pen Paths"))
@@ -220,3 +229,59 @@ class SVGExporter:
             "avg_path_length": total_length / total_paths if total_paths > 0 else 0.0,
             "bbox": bbox
         }
+    
+    def _assign_stroke_widths_from_analysis(self, 
+                                          grouped_paths: Dict[str, List[List[Tuple[float, float]]]], 
+                                          stroke_analysis: Dict[str, Any]) -> Dict[str, float]:
+        """Assign stroke widths based on thickness analysis results.
+        
+        Args:
+            grouped_paths: Dictionary of grouped paths
+            stroke_analysis: Stroke analysis results
+            
+        Returns:
+            Dictionary mapping group names to stroke widths in mm
+        """
+        stroke_widths = {}
+        
+        # Standard pen sizes in mm
+        pen_sizes = [0.3, 0.5, 0.7, 1.0]
+        
+        # Get thickness statistics
+        thickness_stats = stroke_analysis.get("statistics", {}).get("thickness_stats", {})
+        min_thickness = thickness_stats.get("min", 1.0)
+        max_thickness = thickness_stats.get("max", 5.0)
+        thickness_range = max_thickness - min_thickness
+        
+        # Sort groups by their average thickness (if we can infer it from name)
+        group_names = list(grouped_paths.keys())
+        
+        # Try to infer thickness order from group names
+        def thickness_order_key(name: str) -> int:
+            name_lower = name.lower()
+            if "thin" in name_lower:
+                return 0
+            elif "medium" in name_lower:
+                return 1
+            elif "thick" in name_lower:
+                return 2
+            elif "group_0" in name_lower or name_lower.endswith("_0"):
+                return 0
+            elif "group_1" in name_lower or name_lower.endswith("_1"):
+                return 1
+            elif "group_2" in name_lower or name_lower.endswith("_2"):
+                return 2
+            else:
+                return 999  # Unknown, put at end
+        
+        sorted_groups = sorted(group_names, key=thickness_order_key)
+        
+        # Assign pen sizes based on position in sorted list
+        for i, group_name in enumerate(sorted_groups):
+            if i < len(pen_sizes):
+                stroke_widths[group_name] = pen_sizes[i]
+            else:
+                # For extra groups, use the largest pen size
+                stroke_widths[group_name] = pen_sizes[-1]
+        
+        return stroke_widths
