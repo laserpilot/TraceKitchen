@@ -9,7 +9,7 @@ import numpy as np
 class SVGExporter:
     """Handles SVG file generation optimized for pen plotters."""
     
-    def __init__(self, width: float = 210, height: float = 297, units: str = "mm"):
+    def __init__(self, width: float = 420, height: float = 297, units: str = "mm"):
         """Initialize SVG exporter.
         
         Args:

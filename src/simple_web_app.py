@@ -104,7 +104,7 @@ def interactive_tracing_page():
                     canvas_width, canvas_height = artboard_presets[preset_choice]
                     st.info(f"Artboard: {canvas_width}mm × {canvas_height}mm")
                 
-                stroke_width = st.number_input("Stroke Width (mm):", value=0.5, min_value=0.1, max_value=5.0, step=0.1)
+                stroke_width = st.number_input("Stroke Width (mm):", value=0.1, min_value=0.1, max_value=5.0, step=0.1)
                 
                 # Scaling options
                 scaling_mode = st.selectbox(

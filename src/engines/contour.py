@@ -15,7 +15,7 @@ class ContourEngine(TracingEngine):
     def get_default_config(self) -> Dict[str, Any]:
         """Get default configuration parameters."""
         return {
-            "contour_mode": "external",  # "external", "list", "ccomp", "tree"
+            "contour_mode": "list",  # "external", "list", "ccomp", "tree" - list gets all contours including nested
             "contour_method": "simple",  # "none", "simple", "tc89_l1", "tc89_kcos"
             "min_contour_area": 50,  # Minimum contour area in pixels
             "smoothing_sigma": 1.0,  # Gaussian smoothing before contour detection

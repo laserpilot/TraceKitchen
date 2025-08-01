@@ -37,7 +37,7 @@ except ImportError:
               help='Minimum path length in pixels')
 @click.option('--simplify', default=1.0, type=float,
               help='Path simplification tolerance (Douglas-Peucker)')
-@click.option('--stroke-width', default=0.5, type=float,
+@click.option('--stroke-width', default=0.1, type=float,
               help='SVG stroke width in mm')
 @click.option('--canvas-width', default=210, type=float,
               help='Canvas width in mm')

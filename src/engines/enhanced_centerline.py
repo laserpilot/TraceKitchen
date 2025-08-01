@@ -1,0 +1,743 @@
+"""Enhanced centerline tracing engine with multi-threshold optimization."""
+
+from typing import List, Dict, Any, Tuple, Optional
+import numpy as np
+from skimage.morphology import skeletonize, thin
+from skimage.filters import gaussian, median
+from skimage import exposure
+import cv2
+from PIL import Image, ImageOps
+
+from .base import TracingEngine
+
+
+class PathQualityMetrics:
+    """Calculate and analyze path quality metrics."""
+    
+    @staticmethod
+    def calculate_metrics(paths: List[List[Tuple[float, float]]], 
+                         original_image: Optional[np.ndarray] = None) -> Dict[str, float]:
+        """Calculate comprehensive path quality metrics."""
+        if not paths:
+            return {
+                'total_length': 0.0,
+                'num_segments': 0,
+                'num_paths': 0,
+                'avg_path_length': 0.0,
+                'smoothness_score': 0.0,
+                'connectivity_score': 0.0,
+                'coverage_ratio': 0.0,
+                'quality_score': 0.0
+            }
+        
+        # Basic metrics
+        total_length = 0.0
+        total_segments = 0
+        num_paths = len(paths)
+        
+        # Calculate path lengths and segments
+        for path in paths:
+            if len(path) < 2:
+                continue
+            
+            path_length = 0.0
+            for i in range(1, len(path)):
+                dx = path[i][0] - path[i-1][0]
+                dy = path[i][1] - path[i-1][1]
+                path_length += np.sqrt(dx*dx + dy*dy)
+            
+            total_length += path_length
+            total_segments += len(path) - 1
+        
+        avg_path_length = total_length / num_paths if num_paths > 0 else 0.0
+        
+        # Smoothness score (lower curvature = higher smoothness)
+        smoothness_score = PathQualityMetrics._calculate_smoothness(paths)
+        
+        # Connectivity score (fewer paths with longer lengths = better)
+        connectivity_score = PathQualityMetrics._calculate_connectivity(paths)
+        
+        # Coverage ratio (if original image provided)
+        coverage_ratio = 0.0
+        if original_image is not None:
+            coverage_ratio = PathQualityMetrics._calculate_coverage(paths, original_image)
+        
+        # Overall quality score (inspired by Inkscape method)
+        # Prioritize: longer total length + fewer segments + better connectivity
+        quality_score = (
+            (total_length / 1000.0) * 0.4 +  # Normalize and weight total length
+            (1.0 / max(1, total_segments / 100.0)) * 0.3 +  # Inverse of segment density
+            connectivity_score * 0.2 +
+            smoothness_score * 0.1
+        )
+        
+        return {
+            'total_length': total_length,
+            'num_segments': total_segments,
+            'num_paths': num_paths,
+            'avg_path_length': avg_path_length,
+            'smoothness_score': smoothness_score,
+            'connectivity_score': connectivity_score,
+            'coverage_ratio': coverage_ratio,
+            'quality_score': quality_score
+        }
+    
+    @staticmethod
+    def _calculate_smoothness(paths: List[List[Tuple[float, float]]]) -> float:
+        """Calculate smoothness score based on path curvature."""
+        if not paths:
+            return 0.0
+        
+        total_curvature = 0.0
+        total_points = 0
+        
+        for path in paths:
+            if len(path) < 3:
+                continue
+            
+            for i in range(1, len(path) - 1):
+                # Calculate angle between consecutive segments
+                p1, p2, p3 = path[i-1], path[i], path[i+1]
+                
+                # Vectors
+                v1 = (p2[0] - p1[0], p2[1] - p1[1])
+                v2 = (p3[0] - p2[0], p3[1] - p2[1])
+                
+                # Calculate angle between vectors
+                dot_product = v1[0] * v2[0] + v1[1] * v2[1]
+                mag1 = np.sqrt(v1[0]**2 + v1[1]**2)
+                mag2 = np.sqrt(v2[0]**2 + v2[1]**2)
+                
+                if mag1 > 0 and mag2 > 0:
+                    cos_angle = dot_product / (mag1 * mag2)
+                    cos_angle = np.clip(cos_angle, -1, 1)
+                    angle = np.arccos(cos_angle)
+                    curvature = abs(np.pi - angle)  # Higher curvature = more deviation from straight
+                    total_curvature += curvature
+                    total_points += 1
+        
+        if total_points == 0:
+            return 1.0
+        
+        avg_curvature = total_curvature / total_points
+        # Convert to smoothness score (0-1, higher = smoother)
+        smoothness = 1.0 / (1.0 + avg_curvature)
+        return smoothness
+    
+    @staticmethod
+    def _calculate_connectivity(paths: List[List[Tuple[float, float]]]) -> float:
+        """Calculate connectivity score - fewer, longer paths are better."""
+        if not paths:
+            return 0.0
+        
+        # Ideal case: one long path
+        # Penalty for having many short paths
+        total_length = sum(
+            sum(np.sqrt((path[i][0] - path[i-1][0])**2 + (path[i][1] - path[i-1][1])**2)
+                for i in range(1, len(path))) if len(path) > 1 else 0
+            for path in paths
+        )
+        
+        if total_length == 0:
+            return 0.0
+        
+        num_paths = len(paths)
+        avg_path_length = total_length / num_paths
+        
+        # Score based on ratio of average path length to number of paths
+        # Fewer paths with longer average length = higher score
+        connectivity = min(1.0, avg_path_length / (num_paths * 10.0))
+        return connectivity
+    
+    @staticmethod
+    def _calculate_coverage(paths: List[List[Tuple[float, float]]], 
+                          original_image: np.ndarray) -> float:
+        """Calculate how well paths cover the original image."""
+        if not paths or original_image.size == 0:
+            return 0.0
+        
+        # Create a rasterized version of the paths
+        height, width = original_image.shape[:2]
+        path_image = np.zeros((height, width), dtype=np.uint8)
+        
+        for path in paths:
+            if len(path) < 2:
+                continue
+            
+            for i in range(1, len(path)):
+                x1, y1 = int(path[i-1][0]), int(path[i-1][1])
+                x2, y2 = int(path[i][0]), int(path[i][1])
+                
+                # Ensure coordinates are within bounds
+                x1, y1 = max(0, min(width-1, x1)), max(0, min(height-1, y1))
+                x2, y2 = max(0, min(width-1, x2)), max(0, min(height-1, y2))
+                
+                cv2.line(path_image, (x1, y1), (x2, y2), 255, 1)
+        
+        # Calculate overlap with original foreground pixels
+        if len(original_image.shape) == 3:
+            original_gray = cv2.cvtColor(original_image, cv2.COLOR_RGB2GRAY)
+        else:
+            original_gray = original_image
+        
+        foreground_pixels = np.sum(original_gray > 127)
+        if foreground_pixels == 0:
+            return 0.0
+        
+        overlap_pixels = np.sum((path_image > 0) & (original_gray > 127))
+        coverage = overlap_pixels / foreground_pixels
+        
+        return min(1.0, coverage)
+
+
+class EnhancedCenterlineEngine(TracingEngine):
+    """Enhanced centerline tracing with multi-threshold optimization."""
+    
+    def get_default_config(self) -> Dict[str, Any]:
+        """Get default configuration parameters."""
+        return {
+            # Multi-threshold optimization
+            "use_multi_threshold": True,
+            "threshold_range": (50, 200),
+            "threshold_steps": 8,
+            
+            # Preprocessing
+            "enhance_contrast": True,
+            "equalize_illumination": True,
+            "apply_median_filter": True,
+            "median_kernel_size": 3,
+            
+            # Skeletonization
+            "smoothing_sigma": 0.8,
+            "skeleton_method": "skeletonize",
+            
+            # Path processing
+            "min_path_length": 10,
+            "douglas_peucker_epsilon": 1.0,
+            "connect_endpoints": True,
+            "endpoint_distance": 5.0,
+            
+            # Quality optimization
+            "quality_weight_length": 0.4,
+            "quality_weight_segments": 0.3,
+            "quality_weight_connectivity": 0.2,
+            "quality_weight_smoothness": 0.1
+        }
+    
+    def trace(self, image: np.ndarray) -> List[List[Tuple[float, float]]]:
+        """Trace image using enhanced centerline extraction with multi-threshold optimization."""
+        import time
+        start_time = time.time()
+        
+        config = {**self.get_default_config(), **self.config}
+        
+        print(f"🎯 Starting enhanced centerline tracing on {image.shape} image...")
+        
+        # Enhanced preprocessing
+        print("📋 Applying enhanced preprocessing...")
+        preprocessed_image = self._enhanced_preprocessing(image, config)
+        
+        if config["use_multi_threshold"]:
+            paths = self._multi_threshold_trace(preprocessed_image, config)
+        else:
+            paths = self._single_threshold_trace(preprocessed_image, config)
+        
+        total_time = time.time() - start_time
+        print(f"🎉 Enhanced centerline tracing complete: {len(paths)} paths in {total_time:.1f}s")
+        
+        return paths
+    
+    def _enhanced_preprocessing(self, image: np.ndarray, config: Dict[str, Any]) -> np.ndarray:
+        """Apply enhanced preprocessing similar to Inkscape method."""
+        # Convert to grayscale first (without thresholding)
+        if len(image.shape) == 3:
+            # Convert RGB to grayscale using standard weights
+            processed = np.dot(image[...,:3], [0.2989, 0.5870, 0.1140]).astype(np.uint8)
+        else:
+            processed = image.astype(np.uint8)
+        
+        print(f"📋 Grayscale conversion: range {processed.min()}-{processed.max()}, mean {processed.mean():.1f}")
+        
+        # Detect light-on-dark images by analyzing the raw grayscale values
+        mean_val = processed.mean()
+        dark_pixels = np.sum(processed < 50)  # Very dark pixels
+        total_pixels = processed.size
+        dark_ratio = dark_pixels / total_pixels
+        
+        print(f"🔍 Image analysis: mean={mean_val:.1f}, dark_ratio={dark_ratio:.2f}")
+        
+        # If image is mostly dark with light features, invert it
+        if mean_val < 100 and dark_ratio > 0.8:
+            print(f"🔄 Detected light-on-dark image (mean={mean_val:.1f}, {dark_ratio:.1%} dark pixels)")
+            processed = 255 - processed
+            print(f"   After inversion: range {processed.min()}-{processed.max()}, mean {processed.mean():.1f}")
+        
+        # Convert to PIL Image for advanced operations
+        pil_image = Image.fromarray(processed, mode='L')
+        
+        # Apply contrast enhancement (like Inkscape's autocontrast)
+        if config.get("enhance_contrast", True):
+            pil_image = ImageOps.autocontrast(pil_image)
+            processed = np.array(pil_image)
+            print(f"✨ Applied contrast enhancement: range {processed.min()}-{processed.max()}")
+        
+        # Equalize illumination
+        if config.get("equalize_illumination", True):
+            processed = exposure.equalize_adapthist(processed)
+            processed = (processed * 255).astype(np.uint8)
+            print(f"💡 Applied illumination equalization: range {processed.min()}-{processed.max()}")
+        
+        # Apply median filter for noise reduction
+        if config.get("apply_median_filter", True):
+            kernel_size = config.get("median_kernel_size", 3)
+            processed = median(processed, np.ones((kernel_size, kernel_size)))
+            processed = (processed * 255).astype(np.uint8)
+            print(f"🔧 Applied median filter: range {processed.min()}-{processed.max()}")
+        
+        print(f"✅ Enhanced preprocessing complete: range {processed.min()}-{processed.max()}")
+        return processed
+    
+    def _multi_threshold_trace(self, image: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
+        """Perform multi-threshold optimization like Inkscape method."""
+        import time
+        
+        threshold_min, threshold_max = config["threshold_range"]
+        steps = config["threshold_steps"]
+        
+        # Adaptive threshold range based on image characteristics
+        img_min, img_max = image.min(), image.max()
+        img_range = img_max - img_min
+        
+        if img_range < 100:  # Low contrast image, adjust thresholds
+            # Use adaptive range based on actual image values
+            margin = max(10, img_range * 0.2)
+            adaptive_min = max(0, img_min + margin)
+            adaptive_max = min(255, img_max - margin)
+            
+            if adaptive_max > adaptive_min:
+                threshold_min, threshold_max = adaptive_min, adaptive_max
+                print(f"📊 Adaptive thresholds: {threshold_min:.0f}-{threshold_max:.0f} (image range: {img_min}-{img_max})")
+        
+        # Limit steps for large images to prevent hanging
+        if image.size > 1000000:  # > 1M pixels
+            steps = min(steps, 5)
+            print(f"⏰ Large image detected, limiting to {steps} threshold steps")
+        
+        thresholds = np.linspace(threshold_min, threshold_max, steps)
+        best_paths = []
+        best_quality = -1.0
+        best_threshold = threshold_min
+        
+        print(f"🎯 Testing {len(thresholds)} thresholds: {[int(t) for t in thresholds]}")
+        
+        for i, threshold in enumerate(thresholds):
+            start_time = time.time()
+            print(f"   Testing threshold {int(threshold)} ({i+1}/{len(thresholds)})...")
+            
+            # Adaptive thresholding based on image characteristics
+            # For inverted light-on-dark images, lines will be darker than background
+            # For normal dark-on-light images, lines will be lighter than background
+            
+            mean_val = image.mean()
+            
+            # Smart thresholding - test both directions
+            binary_image_above = (image > threshold).astype(np.uint8) * 255
+            binary_image_below = (image < threshold).astype(np.uint8) * 255
+            
+            fg_above = np.sum(binary_image_above > 0)
+            fg_below = np.sum(binary_image_below > 0)
+            fg_above_pct = fg_above / image.size * 100
+            fg_below_pct = fg_below / image.size * 100
+            
+            # For images with high mean (bright), lines are likely darker (use below threshold)
+            # For images with low mean (dark), lines are likely brighter (use above threshold)
+            
+            if mean_val > 150:  # Bright image - lines likely darker
+                preferred_direction = "below"
+                preferred_fg = fg_below
+                preferred_pct = fg_below_pct
+                backup_direction = "above"
+                backup_fg = fg_above
+                backup_pct = fg_above_pct
+            else:  # Dark image - lines likely brighter
+                preferred_direction = "above"
+                preferred_fg = fg_above
+                preferred_pct = fg_above_pct
+                backup_direction = "below"
+                backup_fg = fg_below
+                backup_pct = fg_below_pct
+            
+            # Choose thresholding direction
+            if 0.1 <= preferred_pct <= 50:  # Preferred direction gives reasonable foreground
+                binary_image = binary_image_below if preferred_direction == "below" else binary_image_above
+                fg_pixels = preferred_fg
+                direction = preferred_direction
+            elif 0.1 <= backup_pct <= 50:  # Backup direction gives reasonable foreground
+                binary_image = binary_image_below if backup_direction == "below" else binary_image_above
+                fg_pixels = backup_fg
+                direction = backup_direction
+            else:
+                # If neither is reasonable, pick the one with fewer pixels (likely the lines)
+                if fg_above < fg_below and fg_above > 0:
+                    binary_image = binary_image_above
+                    fg_pixels = fg_above
+                    direction = "above"
+                elif fg_below > 0:
+                    binary_image = binary_image_below
+                    fg_pixels = fg_below
+                    direction = "below"
+                else:
+                    # Last resort - pick above
+                    binary_image = binary_image_above
+                    fg_pixels = fg_above
+                    direction = "above"
+            
+            print(f"   📊 Threshold {int(threshold)} ({direction}): {fg_pixels} pixels ({fg_pixels/image.size*100:.1f}%)")
+            
+            # Quick check - if no foreground pixels, skip
+            if fg_pixels == 0:
+                print(f"   ❌ No foreground pixels at threshold {int(threshold)}")
+                continue
+            
+            # Apply skeletonization and path tracing
+            paths = self._trace_with_threshold(binary_image, config)
+            elapsed = time.time() - start_time
+            
+            if not paths:
+                print(f"   ❌ No paths generated at threshold {int(threshold)} ({elapsed:.1f}s)")
+                continue
+            
+            print(f"   ✅ {len(paths)} paths generated at threshold {int(threshold)} ({elapsed:.1f}s)")
+            
+            # Calculate quality metrics
+            try:
+                metrics = PathQualityMetrics.calculate_metrics(paths, image)
+                quality_score = metrics['quality_score']
+                print(f"   📊 Quality score: {quality_score:.3f}")
+            except Exception as e:
+                print(f"   ⚠️ Quality calculation failed: {str(e)}")
+                quality_score = len(paths) / 1000.0  # Fallback scoring
+            
+            # Update best result if this is better
+            if quality_score > best_quality:
+                best_quality = quality_score
+                best_paths = paths
+                best_threshold = threshold
+                print(f"   🎉 New best result! Quality: {quality_score:.3f}")
+        
+        if best_paths:
+            print(f"✅ Multi-threshold complete: {len(best_paths)} paths, best threshold: {int(best_threshold)}")
+        else:
+            print(f"❌ Multi-threshold failed: No valid results from any threshold")
+        
+        return best_paths
+    
+    def _single_threshold_trace(self, image: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
+        """Perform single threshold tracing (fallback method)."""
+        # Use middle of threshold range
+        threshold_min, threshold_max = config["threshold_range"]
+        threshold = (threshold_min + threshold_max) // 2
+        
+        binary_image = (image > threshold).astype(np.uint8) * 255
+        return self._trace_with_threshold(binary_image, config)
+    
+    def _trace_with_threshold(self, binary_image: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
+        """Trace paths from binary image using skeletonization."""
+        # Apply smoothing if requested
+        if config["smoothing_sigma"] > 0:
+            smoothed = gaussian(binary_image.astype(float), sigma=config["smoothing_sigma"])
+            binary_image = (smoothed > 0.5 * np.max(smoothed)).astype(np.uint8) * 255
+        
+        # Convert to binary for skeletonization
+        binary_bool = binary_image > 127
+        
+        # Apply skeletonization
+        if config["skeleton_method"] == "thin":
+            skeleton = thin(binary_bool)
+        else:
+            skeleton = skeletonize(binary_bool)
+        
+        # Convert back to uint8
+        skeleton_image = (skeleton * 255).astype(np.uint8)
+        
+        # Extract paths from skeleton
+        paths = self._extract_paths_from_skeleton(skeleton_image, config)
+        
+        # Filter by minimum length
+        paths = [path for path in paths if len(path) >= config["min_path_length"]]
+        
+        # Simplify paths using Douglas-Peucker algorithm
+        if config["douglas_peucker_epsilon"] > 0:
+            paths = [self._simplify_path(path, config["douglas_peucker_epsilon"]) 
+                    for path in paths]
+        
+        # Connect nearby endpoints if requested
+        if config["connect_endpoints"]:
+            paths = self._connect_endpoints(paths, config["endpoint_distance"])
+        
+        return paths
+    
+    def _extract_paths_from_skeleton(self, skeleton: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
+        """Extract continuous paths from skeletonized image with progress tracking."""
+        import time
+        
+        paths = []
+        start_time = time.time()
+        
+        # Find connected components in skeleton
+        print("🔍 Finding connected components in skeleton...")
+        num_labels, labels = cv2.connectedComponents(skeleton)
+        print(f"   Found {num_labels-1} connected components")
+        
+        if num_labels > 1000:
+            print(f"⚠️ Many components ({num_labels-1}) - this may take a while")
+        
+        # Process components with progress tracking and optimization
+        processed = 0
+        skipped = 0
+        timeout_seconds = 600  # 10 minute timeout
+        
+        # Optimization: Sort components by size (process largest first for better results)
+        component_sizes = []
+        for label in range(1, num_labels):
+            component_mask = (labels == label)
+            component_size = np.sum(component_mask)
+            component_sizes.append((label, component_size))
+        
+        # Sort by size (largest first) but limit to prevent too much overhead
+        if len(component_sizes) < 1000:  # Only sort if reasonable number
+            component_sizes.sort(key=lambda x: x[1], reverse=True)
+            print(f"   Sorted components by size (largest first)")
+        
+        for i, (label, component_size) in enumerate(component_sizes):
+            # Check timeout
+            elapsed = time.time() - start_time
+            if elapsed > timeout_seconds:
+                print(f"⏰ Timeout after {elapsed:.1f}s - processed {processed}/{len(component_sizes)} components")
+                break
+            
+            # Progress update for large numbers of components
+            if len(component_sizes) > 100 and i % max(1, len(component_sizes)//20) == 0:
+                progress_pct = (i / len(component_sizes)) * 100
+                print(f"   Processing component {i+1}/{len(component_sizes)} ({progress_pct:.0f}%) - {len(paths)} paths so far")
+            
+            # Skip very small components early (adaptive threshold)
+            min_component_size = max(config.get("min_component_size", 5), 
+                                   int(skeleton.size / 100000))  # Larger images = higher threshold
+            if component_size < min_component_size:
+                skipped += 1
+                continue
+            
+            # Skip extremely large components that would take too long (>10% of image)
+            if component_size > skeleton.size * 0.1:
+                print(f"   ⚠️ Skipping very large component {label} ({component_size:,} pixels, {component_size/skeleton.size*100:.1f}% of image)")
+                skipped += 1
+                continue
+            
+            # Get component mask
+            component_mask = (labels == label)
+            
+            # Extract ordered path from skeleton pixels with timeout
+            component_start = time.time()
+            try:
+                component_paths = self._trace_skeleton_component_improved(component_mask)
+                component_time = time.time() - component_start
+                
+                # Warn about slow components
+                if component_time > 1.0:
+                    print(f"   ⚠️ Component {label} took {component_time:.1f}s (size: {component_size} pixels)")
+                
+                if component_paths:
+                    paths.extend(component_paths)
+                    processed += 1
+                
+            except Exception as e:
+                print(f"   ❌ Component {label} failed: {str(e)}")
+                continue
+        
+        total_time = time.time() - start_time
+        print(f"✅ Path extraction complete: {len(paths)} paths from {processed} components in {total_time:.1f}s")
+        if skipped > 0:
+            print(f"   Skipped {skipped} small components")
+        
+        return paths
+    
+    def _trace_skeleton_component_improved(self, component_mask: np.ndarray) -> List[List[Tuple[float, float]]]:
+        """Improved skeleton component tracing that handles branches better."""
+        # Get all skeleton pixels
+        skeleton_pixels = np.where(component_mask)
+        if len(skeleton_pixels[0]) == 0:
+            return []
+        
+        # Convert to set of (y, x) coordinates for fast lookup
+        pixels = set(zip(skeleton_pixels[0], skeleton_pixels[1]))
+        
+        if len(pixels) == 1:
+            # Single pixel - return as minimal path
+            y, x = next(iter(pixels))
+            return [[(float(x), float(y))]]
+        
+        # Analyze pixel connectivity to handle branches
+        pixel_neighbors = {}
+        for y, x in pixels:
+            neighbors = []
+            for dy in [-1, 0, 1]:
+                for dx in [-1, 0, 1]:
+                    if dy == 0 and dx == 0:
+                        continue
+                    ny, nx = y + dy, x + dx
+                    if (ny, nx) in pixels:
+                        neighbors.append((ny, nx))
+            pixel_neighbors[(y, x)] = neighbors
+        
+        # Find endpoints (pixels with only one neighbor) and junctions (3+ neighbors)
+        endpoints = [(y, x) for (y, x), neighbors in pixel_neighbors.items() if len(neighbors) == 1]
+        junctions = [(y, x) for (y, x), neighbors in pixel_neighbors.items() if len(neighbors) >= 3]
+        
+        paths = []
+        visited = set()
+        
+        # If we have endpoints, trace from each endpoint
+        if endpoints:
+            for start in endpoints:
+                if start in visited:
+                    continue
+                path = self._trace_path_from_point(start, pixels, pixel_neighbors, visited)
+                if len(path) >= 2:
+                    paths.append([(float(x), float(y)) for y, x in path])
+        
+        # Handle any remaining unvisited pixels (loops or complex structures)
+        for pixel in pixels:
+            if pixel not in visited:
+                path = self._trace_path_from_point(pixel, pixels, pixel_neighbors, visited)
+                if len(path) >= 2:
+                    paths.append([(float(x), float(y)) for y, x in path])
+        
+        return paths if paths else [[(float(x), float(y)) for y, x in pixels]]
+    
+    def _trace_path_from_point(self, start: Tuple[int, int], pixels: set, 
+                              pixel_neighbors: Dict, visited: set) -> List[Tuple[int, int]]:
+        """Trace a path from a starting point."""
+        if start in visited:
+            return []
+        
+        path = [start]
+        visited.add(start)
+        current = start
+        
+        while True:
+            # Find next unvisited neighbor
+            next_pixel = None
+            for neighbor in pixel_neighbors[current]:
+                if neighbor not in visited:
+                    next_pixel = neighbor
+                    break
+            
+            if not next_pixel:
+                break
+            
+            path.append(next_pixel)
+            visited.add(next_pixel)
+            current = next_pixel
+        
+        return path
+    
+    def _simplify_path(self, path: List[Tuple[float, float]], epsilon: float) -> List[Tuple[float, float]]:
+        """Simplify path using Douglas-Peucker algorithm."""
+        if len(path) < 3:
+            return path
+        
+        # Convert to numpy array for OpenCV
+        points = np.array(path, dtype=np.float32).reshape(-1, 1, 2)
+        
+        # Apply Douglas-Peucker simplification
+        simplified = cv2.approxPolyDP(points, epsilon, closed=False)
+        
+        # Convert back to list of tuples
+        if simplified.shape[0] == 0:
+            return path  # Return original if simplification failed
+        
+        # Handle different possible shapes from approxPolyDP
+        if len(simplified.shape) == 3:
+            # Shape is (n, 1, 2) - standard case
+            return [(float(point[0][0]), float(point[0][1])) for point in simplified]
+        else:
+            # Shape is (n, 2) - flattened case
+            return [(float(point[0]), float(point[1])) for point in simplified]
+    
+    def _connect_endpoints(self, paths: List[List[Tuple[float, float]]], max_distance: float) -> List[List[Tuple[float, float]]]:
+        """Connect nearby endpoints of different paths."""
+        if len(paths) < 2:
+            return paths
+        
+        # Find all endpoints
+        endpoints = []
+        for i, path in enumerate(paths):
+            if len(path) >= 2:
+                endpoints.append((i, 0, path[0]))   # Start of path
+                endpoints.append((i, -1, path[-1])) # End of path
+        
+        # Find connections
+        connections = []
+        used_endpoints = set()
+        
+        for i, (path_i, pos_i, point_i) in enumerate(endpoints):
+            if i in used_endpoints:
+                continue
+                
+            for j, (path_j, pos_j, point_j) in enumerate(endpoints[i+1:], i+1):
+                if j in used_endpoints or path_i == path_j:
+                    continue
+                
+                # Calculate distance
+                distance = np.sqrt((point_i[0] - point_j[0])**2 + (point_i[1] - point_j[1])**2)
+                
+                if distance <= max_distance:
+                    connections.append((i, j, path_i, pos_i, path_j, pos_j))
+                    used_endpoints.add(i)
+                    used_endpoints.add(j)
+                    break
+        
+        # Apply connections by merging paths
+        merged_paths = list(paths)
+        path_mapping = {i: i for i in range(len(paths))}
+        
+        for _, _, path_i, pos_i, path_j, pos_j in connections:
+            # Get current path indices after previous merges
+            actual_i = path_mapping.get(path_i, path_i)
+            actual_j = path_mapping.get(path_j, path_j)
+            
+            if actual_i >= len(merged_paths) or actual_j >= len(merged_paths):
+                continue
+                
+            path_a = merged_paths[actual_i]
+            path_b = merged_paths[actual_j]
+            
+            if not path_a or not path_b:
+                continue
+            
+            # Merge paths based on endpoint positions
+            if pos_i == 0 and pos_j == 0:
+                # Connect start to start - reverse one path
+                merged = list(reversed(path_a)) + path_b
+            elif pos_i == 0 and pos_j == -1:
+                # Connect start to end
+                merged = path_b + path_a
+            elif pos_i == -1 and pos_j == 0:
+                # Connect end to start
+                merged = path_a + path_b
+            else:  # pos_i == -1 and pos_j == -1
+                # Connect end to end - reverse one path
+                merged = path_a + list(reversed(path_b))
+            
+            # Replace first path with merged result, mark second as empty
+            merged_paths[actual_i] = merged
+            merged_paths[actual_j] = []
+            
+            # Update mapping for any future references to path_j
+            for k in path_mapping:
+                if path_mapping[k] == actual_j:
+                    path_mapping[k] = actual_i
+        
+        # Filter out empty paths
+        return [path for path in merged_paths if path]

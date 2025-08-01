@@ -20,11 +20,12 @@ class CenterlineEngine(TracingEngine):
             "douglas_peucker_epsilon": 1.0, # Path simplification tolerance
             "skeleton_method": "skeletonize", # 'skeletonize' or 'thin'
             "connect_endpoints": True,      # Attempt to connect nearby endpoints
-            "endpoint_distance": 5.0       # Maximum distance to connect endpoints
+            "endpoint_distance": 5.0,      # Maximum distance to connect endpoints
+            "max_dimension": 2048          # Downsample images larger than this
         }
     
     def trace(self, image: np.ndarray) -> List[List[Tuple[float, float]]]:
-        """Trace image using centerline extraction.
+        """Trace image using centerline extraction with progress tracking.
         
         Args:
             image: Binary image (0=background, 255=foreground)
@@ -32,14 +33,39 @@ class CenterlineEngine(TracingEngine):
         Returns:
             List of paths as coordinate sequences
         """
+        import time
+        start_time = time.time()
+        
         # Get configuration with defaults
         config = {**self.get_default_config(), **self.config}
+        config["min_component_size"] = 5  # Add minimum component size to reduce noise
+        
+        print(f"🎯 Starting centerline tracing on {image.shape} image...")
+        
+        # Optimization: Downsample very large images for faster processing
+        original_image = image.copy()
+        downsample_factor = 1
+        max_dimension = config.get("max_dimension", 2048)  # Default max dimension
+        
+        if max(image.shape) > max_dimension:
+            downsample_factor = max(image.shape) / max_dimension
+            new_height = int(image.shape[0] / downsample_factor)
+            new_width = int(image.shape[1] / downsample_factor)
+            
+            import cv2
+            image = cv2.resize(image, (new_width, new_height), interpolation=cv2.INTER_AREA)
+            print(f"🔽 Downsampled image from {original_image.shape} to {image.shape} (factor: {downsample_factor:.1f}x)")
+            print(f"   This will speed up processing significantly")
         
         # Preprocess image
+        print("📋 Preprocessing image...")
         binary_image = self.preprocess_image(image)
+        fg_pixels = np.sum(binary_image > 127)
+        print(f"   Foreground pixels: {fg_pixels:,} ({fg_pixels/image.size*100:.1f}%)")
         
         # Apply smoothing if requested
         if config["smoothing_sigma"] > 0:
+            print(f"🌊 Applying Gaussian smoothing (sigma={config['smoothing_sigma']})...")
             smoothed = gaussian(binary_image.astype(float), sigma=config["smoothing_sigma"])
             # Use a lower threshold for smoothed binary images
             binary_image = (smoothed > 0.5 * np.max(smoothed)).astype(np.uint8) * 255
@@ -47,47 +73,155 @@ class CenterlineEngine(TracingEngine):
         # Convert to binary for skeletonization (True/False)
         binary_bool = binary_image > 127
         
-        # Apply skeletonization
+        # Apply skeletonization with timing
+        print(f"🦴 Applying {config['skeleton_method']} skeletonization...")
+        skel_start = time.time()
         if config["skeleton_method"] == "thin":
             skeleton = thin(binary_bool)
         else:
             skeleton = skeletonize(binary_bool)
+        skel_time = time.time() - skel_start
         
         # Convert back to uint8
         skeleton_image = (skeleton * 255).astype(np.uint8)
+        skeleton_pixels = np.sum(skeleton)
+        print(f"✅ Skeletonization complete in {skel_time:.1f}s - {skeleton_pixels:,} skeleton pixels")
+        
+        if skeleton_pixels == 0:
+            print("❌ No skeleton pixels found - check preprocessing")
+            return []
+        
+        if skeleton_pixels > 500000:  # > 500K skeleton pixels
+            print("⚠️ Very complex skeleton - this may take several minutes")
         
         # Extract paths from skeleton
         paths = self._extract_paths_from_skeleton(skeleton_image, config)
         
+        if not paths:
+            print("❌ No paths extracted from skeleton")
+            return []
+        
         # Filter by minimum length
+        print(f"🔍 Filtering paths by minimum length ({config['min_path_length']} pixels)...")
+        original_count = len(paths)
         paths = [path for path in paths if len(path) >= config["min_path_length"]]
+        filtered_count = len(paths)
+        print(f"   Kept {filtered_count}/{original_count} paths after length filtering")
         
         # Simplify paths using Douglas-Peucker algorithm
-        if config["douglas_peucker_epsilon"] > 0:
+        if config["douglas_peucker_epsilon"] > 0 and paths:
+            print(f"📐 Simplifying paths (epsilon={config['douglas_peucker_epsilon']})...")
+            original_points = sum(len(path) for path in paths)
             paths = [self._simplify_path(path, config["douglas_peucker_epsilon"]) 
                     for path in paths]
+            simplified_points = sum(len(path) for path in paths)
+            print(f"   Simplified from {original_points:,} to {simplified_points:,} points")
         
         # Connect nearby endpoints if requested
-        if config["connect_endpoints"]:
+        if config["connect_endpoints"] and len(paths) > 1:
+            print(f"🔗 Connecting nearby endpoints (distance={config['endpoint_distance']})...")
+            original_path_count = len(paths)
             paths = self._connect_endpoints(paths, config["endpoint_distance"])
+            connected_path_count = len(paths)
+            print(f"   Connected paths: {original_path_count} -> {connected_path_count}")
+        
+        # Scale paths back up if image was downsampled
+        if downsample_factor > 1:
+            print(f"🔼 Scaling paths back up by factor {downsample_factor:.1f}x...")
+            scaled_paths = []
+            for path in paths:
+                scaled_path = [(x * downsample_factor, y * downsample_factor) for x, y in path]
+                scaled_paths.append(scaled_path)
+            paths = scaled_paths
+            print(f"   Scaled {len(paths)} paths to original image dimensions")
+        
+        total_time = time.time() - start_time
+        print(f"🎉 Centerline tracing complete: {len(paths)} paths in {total_time:.1f}s")
         
         return paths
     
     def _extract_paths_from_skeleton(self, skeleton: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
-        """Extract continuous paths from skeletonized image."""
+        """Extract continuous paths from skeletonized image with progress tracking."""
+        import time
+        
         paths = []
+        start_time = time.time()
         
         # Find connected components in skeleton
+        print("🔍 Finding connected components in skeleton...")
         num_labels, labels = cv2.connectedComponents(skeleton)
+        print(f"   Found {num_labels-1} connected components")
         
-        for label in range(1, num_labels):  # Skip background (label 0)
-            # Get pixels for this component
+        if num_labels > 1000:
+            print(f"⚠️ Many components ({num_labels-1}) - this may take a while")
+        
+        # Process components with progress tracking and optimization
+        processed = 0
+        skipped = 0
+        timeout_seconds = 600  # 10 minute timeout
+        
+        # Optimization: Sort components by size (process largest first for better results)
+        component_sizes = []
+        for label in range(1, num_labels):
+            component_mask = (labels == label)
+            component_size = np.sum(component_mask)
+            component_sizes.append((label, component_size))
+        
+        # Sort by size (largest first) but limit to prevent too much overhead
+        if len(component_sizes) < 1000:  # Only sort if reasonable number
+            component_sizes.sort(key=lambda x: x[1], reverse=True)
+            print(f"   Sorted components by size (largest first)")
+        
+        for i, (label, component_size) in enumerate(component_sizes):
+            # Check timeout
+            elapsed = time.time() - start_time
+            if elapsed > timeout_seconds:
+                print(f"⏰ Timeout after {elapsed:.1f}s - processed {processed}/{len(component_sizes)} components")
+                break
+            
+            # Progress update for large numbers of components
+            if len(component_sizes) > 100 and i % max(1, len(component_sizes)//20) == 0:
+                progress_pct = (i / len(component_sizes)) * 100
+                print(f"   Processing component {i+1}/{len(component_sizes)} ({progress_pct:.0f}%) - {len(paths)} paths so far")
+            
+            # Skip very small components early (adaptive threshold based on image size)
+            min_component_size = max(config.get("min_component_size", 5), 
+                                   int(skeleton.size / 100000))  # Larger images = higher threshold
+            if component_size < min_component_size:
+                skipped += 1
+                continue
+            
+            # Skip extremely large components that would take too long (>10% of image)
+            if component_size > skeleton.size * 0.1:
+                print(f"   ⚠️ Skipping very large component {label} ({component_size:,} pixels, {component_size/skeleton.size*100:.1f}% of image)")
+                skipped += 1
+                continue
+            
+            # Get component mask
             component_mask = (labels == label)
             
-            # Extract ordered path from skeleton pixels
-            component_path = self._trace_skeleton_component(component_mask)
-            if component_path and len(component_path) >= 2:
-                paths.append(component_path)
+            # Extract ordered path from skeleton pixels with timeout
+            component_start = time.time()
+            try:
+                component_path = self._trace_skeleton_component(component_mask)
+                component_time = time.time() - component_start
+                
+                # Warn about slow components
+                if component_time > 1.0:
+                    print(f"   ⚠️ Component {label} took {component_time:.1f}s (size: {component_size} pixels)")
+                
+                if component_path and len(component_path) >= 2:
+                    paths.append(component_path)
+                    processed += 1
+                
+            except Exception as e:
+                print(f"   ❌ Component {label} failed: {str(e)}")
+                continue
+        
+        total_time = time.time() - start_time
+        print(f"✅ Path extraction complete: {len(paths)} paths from {processed} components in {total_time:.1f}s")
+        if skipped > 0:
+            print(f"   Skipped {skipped} small components")
         
         return paths
     

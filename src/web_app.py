@@ -12,16 +12,21 @@ import base64
 import json
 from pathlib import Path
 import time
+import cv2
+import logging
+import traceback
 
 # Import OptiTrace modules
 from preprocessing.image_prep import ImagePreprocessor
 from engines.centerline import CenterlineEngine
+from engines.enhanced_centerline import EnhancedCenterlineEngine
 from engines.contour import ContourEngine
 from engines.hybrid import HybridEngine
 from engines.weighted_centerline import WeightedCenterlineEngine
 from utils.svg_export import SVGExporter
 from utils.engine_comparison import EngineComparator
 from utils.visualization import PathVisualizer, QualityAnalyzer
+from utils.quality_analyzer import AdvancedQualityAnalyzer
 from utils.batch_processor import BatchProcessor, BatchConfigManager
 
 try:
@@ -62,9 +67,11 @@ def main():
 
 def interactive_tracing_page():
     """Interactive tracing with real-time parameter adjustment."""
+    st.sidebar.title("Controls")
+    ui_mode = st.sidebar.radio("UI Mode", ["Simple", "Advanced"], help="Switch between simple and advanced controls.")
+
     st.header("Interactive Tracing")
     
-    # File upload
     uploaded_file = st.file_uploader(
         "Upload an image",
         type=['png', 'jpg', 'jpeg'],
@@ -72,171 +79,372 @@ def interactive_tracing_page():
     )
     
     if uploaded_file is not None:
-        # Load and display original image
         image = Image.open(uploaded_file)
         image_array = np.array(image)
         
-        col1, col2 = st.columns([1, 1])
+        col1, col2, col3 = st.columns(3)
         
         with col1:
             st.subheader("Original Image")
-            st.image(image, caption="Uploaded Image", use_column_width=True)
-            
-            # Image info
+            st.markdown('<div style="background-color: white; padding: 10px; border-radius: 5px;">', unsafe_allow_html=True)
+            st.image(image, caption="Uploaded Image", use_container_width=True)
+            st.markdown('</div>', unsafe_allow_html=True)
             st.info(f"Size: {image.size[0]} × {image.size[1]} pixels")
+
+        # Engine selection
+        engine_options = ["Hybrid (Auto)", "Enhanced Centerline", "Centerline", "Contour"]
+        if POTRACE_AVAILABLE:
+            engine_options.append("Potrace")
         
+        selected_engine = st.sidebar.selectbox("Tracing Engine:", engine_options, key="main_engine_selector")
+
+        # Get parameters based on UI mode
+        if ui_mode == "Advanced":
+            params = get_advanced_parameters(selected_engine)
+        else:
+            params = get_simple_parameters()
+
+        # Preprocessing and preview
         with col2:
+            st.subheader("Preprocessing Preview")
+            st.info("💡 **Expected Result**: White lines on BLACK background (what tracers need)")
+            
+            with st.spinner("🔄 Preprocessing image..."):
+                binary_image = preprocess_image_for_preview(image_array, params)
+            
+            st.markdown('<div style="background-color: white; padding: 10px; border-radius: 5px;">', unsafe_allow_html=True)
+            st.image(binary_image, caption="Preprocessed Image", use_container_width=True)
+            st.markdown('</div>', unsafe_allow_html=True)
+            
+            # Show preprocessing stats with clear guidance
+            if binary_image is not None:
+                foreground_pixels = np.sum(binary_image > 127)
+                total_pixels = binary_image.size
+                fg_percent = (foreground_pixels / total_pixels) * 100
+                
+                # Clear guidance based on foreground percentage
+                if fg_percent > 50:
+                    st.error(f"❌ {fg_percent:.1f}% foreground - This will trace the BACKGROUND, not your lines!")
+                    st.error("🔧 **Fix**: Enable 'Invert Image' to make lines white on black background")
+                elif fg_percent < 1:
+                    st.warning(f"⚠️ {fg_percent:.1f}% foreground - Very few pixels to trace")
+                    st.info("💡 Try lowering threshold or checking if inversion is needed")
+                else:
+                    st.success(f"✅ {fg_percent:.1f}% foreground - Good ratio for line art!")
+                
+                st.caption(f"📊 Foreground: {foreground_pixels:,} pixels ({fg_percent:.1f}%)")
+            
+            enlarge_preview = st.checkbox("Enlarge Preview")
+
+        if enlarge_preview:
+            st.subheader("Enlarged Preprocessing Preview")
+            st.image(binary_image, use_container_width=True)
+
+        with col3:
             st.subheader("Vectorized Preview")
             
-            # Engine selection
-            engine_options = ["Hybrid (Auto)", "Centerline", "Contour"]
-            if POTRACE_AVAILABLE:
-                engine_options.append("Potrace")
-            
-            selected_engine = st.selectbox("Tracing Engine:", engine_options)
-            
-            # Real-time parameter adjustment
-            with st.expander("⚙️ Engine Parameters", expanded=True):
-                params = get_engine_parameters(selected_engine)
-            
             # Trace button and auto-refresh
-            auto_update = st.checkbox("Auto-update preview", value=True)
-            manual_update = st.button("Update Preview")
+            auto_update = st.sidebar.checkbox("Auto-update preview", value=True)
+            manual_update = st.sidebar.button("Update Preview")
             
             if auto_update or manual_update:
                 with st.spinner("Tracing..."):
                     traced_paths, metrics, svg_content = trace_image(
-                        image_array, selected_engine, params
+                        binary_image, selected_engine, params
                     )
                 
                 if traced_paths:
-                    # Display SVG preview
                     display_svg_preview(svg_content)
-                    
-                    # Display metrics
-                    display_metrics(metrics, traced_paths)
-                    
-                    # Export options
-                    export_section(svg_content, traced_paths, metrics)
+                    st.session_state['traced_paths'] = traced_paths
+                    st.session_state['metrics'] = metrics
+                    st.session_state['svg_content'] = svg_content
                 else:
                     st.error("No paths were traced. Try adjusting the parameters.")
 
+        if 'traced_paths' in st.session_state:
+            export_section(st.session_state['svg_content'], st.session_state['traced_paths'], st.session_state['metrics'])
 
-def get_engine_parameters(engine_name):
-    """Get parameter controls for the selected engine."""
+def preprocess_image_for_preview(image_array, params):
+    """Preprocess the image for preview based on UI parameters."""
+    try:
+        preprocessor = ImagePreprocessor()
+        
+        # Debug original image
+        st.info(f"🖼️ Processing image: {image_array.shape}, dtype: {image_array.dtype}")
+        
+        # Convert to grayscale with better error handling
+        if len(image_array.shape) == 3 and image_array.shape[2] == 4: # RGBA
+            st.info("🌈 Converting RGBA to grayscale with white background")
+            # Handle transparency
+            img = Image.fromarray(image_array.astype(np.uint8))
+            # Create a white background image
+            background = Image.new("RGB", img.size, (255, 255, 255))
+            if img.mode == 'RGBA':
+                background.paste(img, mask=img.split()[3]) # 3 is the alpha channel
+            else:
+                background.paste(img)
+            gray = background.convert('L')
+            gray = np.array(gray)
+        elif len(image_array.shape) == 3: # RGB
+            st.info("🌈 Converting RGB to grayscale")
+            img = Image.fromarray(image_array.astype(np.uint8))
+            gray = img.convert('L')
+            gray = np.array(gray)
+        else: # Already grayscale
+            st.info("⬜ Already grayscale")
+            gray = image_array.astype(np.uint8) if image_array.dtype != np.uint8 else image_array
+        
+        st.success(f"✅ Grayscale conversion complete: {gray.shape}, range: {gray.min()}-{gray.max()}")
+
+        # Apply thresholding with validation
+        auto_method = params.get('auto_threshold_method', 'None')
+        threshold_val = params.get('threshold', 127)
+        
+        if auto_method != 'None' and hasattr(cv2, f"THRESH_{auto_method.upper()}"):
+            st.info(f"🎯 Applying auto threshold: {auto_method}")
+            thresh_type = cv2.THRESH_BINARY + getattr(cv2, f"THRESH_{auto_method.upper()}")
+            _, binary = cv2.threshold(gray, 0, 255, thresh_type)
+        else:
+            st.info(f"🎯 Applying manual threshold: {threshold_val}")
+            _, binary = cv2.threshold(gray, threshold_val, 255, cv2.THRESH_BINARY)
+        
+        st.success(f"✅ Thresholding complete: {np.sum(binary > 0)} foreground pixels")
+
+        # Apply inversion if requested
+        if params.get('invert', True):
+            st.info("🔄 Inverting image (black becomes white)")
+            binary = 255 - binary
+            st.success(f"✅ Inversion complete: {np.sum(binary > 0)} foreground pixels after inversion")
+
+        # Apply cleaning if requested
+        if params.get('clean_image', False):
+            st.info("🧹 Applying image cleaning...")
+            original_pixels = np.sum(binary > 0)
+            binary = preprocessor.clean_image(
+                binary,
+                remove_noise=params.get('remove_noise', True),
+                fill_gaps=params.get('fill_gaps', True),
+                noise_kernel_size=params.get('noise_kernel_size', 3),
+                gap_kernel_size=params.get('gap_kernel_size', 3)
+            )
+            cleaned_pixels = np.sum(binary > 0)
+            st.success(f"✅ Cleaning complete: {original_pixels} -> {cleaned_pixels} pixels")
+        
+        # Final validation
+        if binary is None:
+            st.error("❌ Binary image is None after preprocessing")
+            return np.zeros((100, 100), dtype=np.uint8)
+        
+        if np.sum(binary > 0) == 0:
+            st.warning("⚠️ No foreground pixels found after preprocessing")
+        
+        return binary.astype(np.uint8)
+        
+    except Exception as e:
+        st.error(f"❌ Error in preprocessing: {str(e)}")
+        st.error(f"📋 Traceback: {traceback.format_exc()}")
+        # Return a fallback binary image
+        return np.zeros((100, 100), dtype=np.uint8)
+
+def get_simple_parameters():
+    """Get parameter controls for the simple UI."""
+    params = {}
+    st.sidebar.subheader("Preprocessing")
+    params['invert'] = st.sidebar.checkbox(
+        "✅ Invert Image (for black lines on white)", value=True,
+        help="ENABLE this for black-on-white artwork to make lines traceable", key="simple_invert"
+    )
+    params['auto_threshold_method'] = 'None' # Force manual threshold in simple mode
+    params['threshold'] = st.sidebar.slider(
+        "Binary Threshold:", 0, 255, 127,
+        help="Threshold for black/white conversion", key="simple_threshold"
+    )
+    return params
+
+def get_advanced_parameters(selected_engine):
+    """Get parameter controls for the advanced UI."""
     params = {}
     
-    if engine_name == "Hybrid (Auto)":
-        params['selection_mode'] = st.selectbox(
+    st.sidebar.subheader("Advanced Preprocessing")
+    params['invert'] = st.sidebar.checkbox(
+        "✅ Invert Image (for black lines on white)", value=True,
+        help="ENABLE this for black-on-white artwork to make lines traceable", key="adv_invert"
+    )
+    params['auto_threshold_method'] = st.sidebar.selectbox(
+        "Auto Threshold Method",
+        ['None', 'OTSU'],
+        help="Use automatic thresholding or manual slider.", key="adv_auto_thresh"
+    )
+    if params['auto_threshold_method'] == 'None':
+        params['threshold'] = st.sidebar.slider("Manual Threshold", 0, 255, 127, key="adv_manual_thresh")
+
+    params['clean_image'] = st.sidebar.checkbox("Clean Image", value=False, key="adv_clean")
+    if params['clean_image']:
+        params['remove_noise'] = st.sidebar.checkbox("Remove Noise", value=True, key="adv_noise")
+        params['noise_kernel_size'] = st.sidebar.slider("Noise Kernel Size", 1, 11, 3, step=2, key="adv_noise_kernel")
+        params['fill_gaps'] = st.sidebar.checkbox("Fill Gaps", value=True, key="adv_gaps")
+        params['gap_kernel_size'] = st.sidebar.slider("Gap Kernel Size", 1, 11, 3, step=2, key="adv_gap_kernel")
+
+    st.sidebar.subheader("Engine Parameters")
+    params['selected_engine'] = selected_engine
+
+    if selected_engine == "Hybrid (Auto)":
+        params['selection_mode'] = st.sidebar.selectbox(
             "Selection Mode:", 
             ["auto", "best_quality", "fastest", "compare_all"],
-            help="How to select the best engine"
+            help="How to select the best engine", key="adv_hybrid_mode"
         )
-        params['quality_threshold'] = st.slider(
+        params['quality_threshold'] = st.sidebar.slider(
             "Quality Threshold:", 0.0, 1.0, 0.7, 0.1,
-            help="Minimum quality score to accept"
+            help="Minimum quality score to accept", key="adv_hybrid_qual"
         )
         
-    elif engine_name in ["Centerline", "Contour"]:
-        params['smoothing_sigma'] = st.slider(
+    elif selected_engine == "Enhanced Centerline":
+        st.sidebar.subheader("🚀 Enhanced Features")
+        params['use_multi_threshold'] = st.sidebar.checkbox(
+            "Multi-threshold Optimization", value=True,
+            help="Test multiple thresholds and select best result", key="adv_multi_thresh"
+        )
+        
+        if params['use_multi_threshold']:
+            col1, col2 = st.sidebar.columns(2)
+            with col1:
+                threshold_min = st.number_input("Min Threshold", 10, 200, 50, key="adv_thresh_min")
+            with col2:
+                threshold_max = st.number_input("Max Threshold", 50, 250, 200, key="adv_thresh_max")
+            params['threshold_range'] = (threshold_min, threshold_max)
+            params['threshold_steps'] = st.sidebar.slider("Threshold Steps", 3, 15, 8, key="adv_thresh_steps")
+        
+        params['enhance_contrast'] = st.sidebar.checkbox("Auto Contrast", value=True, key="adv_contrast")
+        params['equalize_illumination'] = st.sidebar.checkbox("Equalize Illumination", value=True, key="adv_illum")
+        params['apply_median_filter'] = st.sidebar.checkbox("Median Filter", value=True, key="adv_median")
+        
+        # Standard parameters
+        params['smoothing_sigma'] = st.sidebar.slider(
             "Smoothing:", 0.0, 3.0, 0.8, 0.1,
-            help="Gaussian smoothing before processing"
+            help="Gaussian smoothing before processing", key="adv_enh_smoothing"
         )
-        params['min_path_length'] = st.slider(
+        params['min_path_length'] = st.sidebar.slider(
             "Min Path Length:", 1, 50, 10,
-            help="Minimum path length in pixels"
+            help="Minimum path length in pixels", key="adv_enh_min_len"
         )
-        params['douglas_peucker_epsilon'] = st.slider(
+        params['douglas_peucker_epsilon'] = st.sidebar.slider(
             "Simplification:", 0.0, 5.0, 1.0, 0.1,
-            help="Path simplification tolerance"
+            help="Path simplification tolerance", key="adv_enh_simplify"
         )
         
-        if engine_name == "Contour":
-            params['contour_mode'] = st.selectbox(
+    elif selected_engine in ["Centerline", "Contour"]:
+        params['smoothing_sigma'] = st.sidebar.slider(
+            "Smoothing:", 0.0, 3.0, 0.8, 0.1,
+            help="Gaussian smoothing before processing", key="adv_smoothing"
+        )
+        params['min_path_length'] = st.sidebar.slider(
+            "Min Path Length:", 1, 50, 10,
+            help="Minimum path length in pixels", key="adv_min_len"
+        )
+        params['douglas_peucker_epsilon'] = st.sidebar.slider(
+            "Simplification:", 0.0, 5.0, 1.0, 0.1,
+            help="Path simplification tolerance", key="adv_simplify"
+        )
+        
+        if selected_engine == "Centerline":
+            params['skeleton_method'] = st.sidebar.selectbox("Skeleton Method", ['skeletonize', 'thin'], key="adv_center_skel")
+
+        if selected_engine == "Contour":
+            params['contour_mode'] = st.sidebar.selectbox(
                 "Contour Mode:", 
                 ["external", "list", "ccomp", "tree"],
-                help="Contour detection mode"
+                help="Contour detection mode", key="adv_contour_mode"
             )
-            params['min_contour_area'] = st.slider(
+            params['min_contour_area'] = st.sidebar.slider(
                 "Min Area:", 10, 1000, 50,
-                help="Minimum contour area in pixels"
+                help="Minimum contour area in pixels", key="adv_contour_area"
             )
     
-    elif engine_name == "Potrace":
-        params['turnpolicy'] = st.selectbox(
+    elif selected_engine == "Potrace":
+        params['turnpolicy'] = st.sidebar.selectbox(
             "Turn Policy:", 
             ["minority", "majority", "black", "white", "left", "right"],
-            help="How to resolve ambiguities in path direction"
+            help="How to resolve ambiguities in path direction", key="adv_potrace_turn"
         )
-        params['turdsize'] = st.slider(
+        params['turdsize'] = st.sidebar.slider(
             "Noise Suppression:", 0, 10, 2,
-            help="Suppress speckles of up to this size"
+            help="Suppress speckles of up to this size", key="adv_potrace_turd"
         )
-        params['alphamax'] = st.slider(
+        params['alphamax'] = st.sidebar.slider(
             "Corner Threshold:", 0.0, 2.0, 1.0, 0.1,
-            help="Corner threshold parameter"
+            help="Corner threshold parameter", key="adv_potrace_alpha"
         )
-    
-    # Common preprocessing options
-    st.subheader("Preprocessing")
-    params['invert'] = st.checkbox(
-        "Invert Image", value=True,
-        help="Invert colors (for black lines on white background)"
-    )
-    params['threshold'] = st.slider(
-        "Binary Threshold:", 0, 255, 127,
-        help="Threshold for black/white conversion"
-    )
-    
+        
     return params
 
 
-def trace_image(image_array, engine_name, params):
+def trace_image(binary_image, engine_name, params):
     """Trace image with selected engine and parameters."""
+    debug_info = {
+        'engine_name': engine_name,
+        'image_shape': binary_image.shape if binary_image is not None else None,
+        'image_type': type(binary_image).__name__,
+        'image_stats': {
+            'min': np.min(binary_image) if binary_image is not None else None,
+            'max': np.max(binary_image) if binary_image is not None else None,
+            'unique_vals': len(np.unique(binary_image)) if binary_image is not None else None
+        } if binary_image is not None else None
+    }
+    
+    # Display debug info
+    with st.expander("🔍 Debug Information", expanded=False):
+        st.json(debug_info)
+        if binary_image is not None:
+            st.text(f"Image shape: {binary_image.shape}")
+            st.text(f"Value range: {np.min(binary_image)} to {np.max(binary_image)}")
+            st.text(f"Unique values: {np.unique(binary_image)}")
+    
     try:
-        # Preprocess image
-        preprocessor = ImagePreprocessor()
-        if params.get('invert', True):
-            binary_image = preprocessor.prepare_for_tracing(image_array, invert=True)
-        else:
-            # Convert to binary using threshold
-            if len(image_array.shape) == 3:
-                gray = np.dot(image_array[...,:3], [0.2989, 0.5870, 0.1140])
-            else:
-                gray = image_array.copy()
-            binary_image = np.where(gray > params.get('threshold', 127), 255, 0).astype(np.uint8)
-        
+        st.info(f"🔄 Creating {engine_name} engine...")
         # Create engine
         engine = create_engine(engine_name, params)
+        st.success(f"✅ Engine created successfully")
         
         # Trace paths
+        st.info(f"🎯 Starting tracing with {engine_name}...")
         start_time = time.time()
         paths = engine.trace(binary_image)
         processing_time = time.time() - start_time
+        st.success(f"✅ Tracing completed in {processing_time:.3f}s")
         
-        # Calculate metrics
+        # Calculate metrics with detailed logging
         if paths:
+            st.info(f"📊 Found {len(paths)} paths, calculating metrics...")
             total_points = sum(len(path) for path in paths)
             total_length = 0.0
-            for path in paths:
+            valid_paths = 0
+            
+            for i, path in enumerate(paths):
                 if len(path) < 2:
+                    st.warning(f"⚠️ Path {i} has only {len(path)} points - skipping")
                     continue
-                for i in range(1, len(path)):
-                    dx = path[i][0] - path[i-1][0]
-                    dy = path[i][1] - path[i-1][1]
+                valid_paths += 1
+                for j in range(1, len(path)):
+                    dx = path[j][0] - path[j-1][0]
+                    dy = path[j][1] - path[j-1][1]
                     total_length += np.sqrt(dx*dx + dy*dy)
             
             metrics = {
                 'num_paths': len(paths),
+                'valid_paths': valid_paths,
                 'total_points': total_points,
                 'total_length': total_length,
                 'avg_path_length': total_length / len(paths) if paths else 0,
                 'processing_time': processing_time,
                 'efficiency': total_points / total_length if total_length > 0 else 0
             }
+            st.success(f"✅ Metrics calculated: {valid_paths} valid paths, {total_points} points")
         else:
+            st.error("❌ No paths generated by tracing engine")
             metrics = {
                 'num_paths': 0,
+                'valid_paths': 0,
                 'total_points': 0,
                 'total_length': 0.0,
                 'avg_path_length': 0.0,
@@ -244,13 +452,19 @@ def trace_image(image_array, engine_name, params):
                 'efficiency': 0
             }
         
-        # Generate SVG
+        # Generate SVG with detailed logging
+        st.info("🎨 Generating SVG content...")
         svg_content = generate_svg(paths)
+        if svg_content:
+            st.success(f"✅ SVG generated ({len(svg_content)} characters)")
+        else:
+            st.error("❌ Failed to generate SVG content")
         
         return paths, metrics, svg_content
         
     except Exception as e:
-        st.error(f"Error during tracing: {str(e)}")
+        st.error(f"❌ Error during tracing: {str(e)}")
+        st.error(f"📋 Traceback: {traceback.format_exc()}")
         return [], {}, ""
 
 
@@ -261,11 +475,22 @@ def create_engine(engine_name, params):
             selection_mode=params.get('selection_mode', 'auto'),
             quality_threshold=params.get('quality_threshold', 0.7)
         )
+    elif engine_name == "Enhanced Centerline":
+        return EnhancedCenterlineEngine(
+            use_multi_threshold=params.get('use_multi_threshold', True),
+            threshold_range=params.get('threshold_range', (50, 200)),
+            threshold_steps=params.get('threshold_steps', 8),
+            enhance_contrast=params.get('enhance_contrast', True),
+            smoothing_sigma=params.get('smoothing_sigma', 0.8),
+            min_path_length=params.get('min_path_length', 10),
+            douglas_peucker_epsilon=params.get('douglas_peucker_epsilon', 1.0)
+        )
     elif engine_name == "Centerline":
         return CenterlineEngine(
             smoothing_sigma=params.get('smoothing_sigma', 0.8),
             min_path_length=params.get('min_path_length', 10),
-            douglas_peucker_epsilon=params.get('douglas_peucker_epsilon', 1.0)
+            douglas_peucker_epsilon=params.get('douglas_peucker_epsilon', 1.0),
+            skeleton_method=params.get('skeleton_method', 'skeletonize')
         )
     elif engine_name == "Contour":
         return ContourEngine(
@@ -285,34 +510,126 @@ def create_engine(engine_name, params):
 
 
 def generate_svg(paths):
-    """Generate SVG content from paths."""
+    """Generate SVG content from paths with detailed error handling."""
     if not paths:
+        st.warning("⚠️ No paths provided to generate_svg")
         return ""
     
-    # Create temporary SVG
-    exporter = SVGExporter(width=210, height=297)
+    st.info(f"🎨 Generating SVG from {len(paths)} paths...")
     
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.svg', delete=False) as tmp:
-        exporter.export_paths(paths, tmp.name)
-        tmp_path = tmp.name
-    
-    # Read SVG content
     try:
-        with open(tmp_path, 'r') as f:
-            svg_content = f.read()
-        Path(tmp_path).unlink()  # Clean up
-        return svg_content
-    except Exception:
+        # Create temporary SVG with validation
+        exporter = SVGExporter(width=420, height=297)
+        
+        # Create temporary file with proper error handling
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.svg', delete=False) as tmp:
+            tmp_path = tmp.name
+        
+        # Export paths with error handling
+        try:
+            exporter.export_paths(paths, tmp_path)
+            st.success(f"✅ SVG exported to temporary file: {tmp_path}")
+        except Exception as e:
+            st.error(f"❌ Failed to export paths: {str(e)}")
+            return ""
+        
+        # Read SVG content with validation
+        try:
+            if not Path(tmp_path).exists():
+                st.error(f"❌ Temporary SVG file not found: {tmp_path}")
+                return ""
+            
+            file_size = Path(tmp_path).stat().st_size
+            st.info(f"📄 Reading SVG file ({file_size} bytes)")
+            
+            with open(tmp_path, 'r', encoding='utf-8') as f:
+                svg_content = f.read()
+            
+            if not svg_content.strip():
+                st.error("❌ SVG file is empty")
+                return ""
+            
+            if not svg_content.startswith('<?xml') and not svg_content.startswith('<svg'):
+                st.error("❌ SVG content doesn't appear to be valid XML/SVG")
+                st.text(f"First 100 chars: {svg_content[:100]}")
+                return ""
+            
+            # Add a white background to the SVG for better viewing
+            if '<svg ' in svg_content:
+                svg_content = svg_content.replace('<svg ', '<svg style="background-color:white; border: 1px solid #ccc;" ', 1)
+            
+            st.success(f"✅ SVG content loaded ({len(svg_content)} characters)")
+            
+            # Clean up temporary file
+            Path(tmp_path).unlink()
+            
+            return svg_content
+            
+        except Exception as e:
+            st.error(f"❌ Failed to read SVG file: {str(e)}")
+            # Clean up on error
+            try:
+                Path(tmp_path).unlink()
+            except:
+                pass
+            return ""
+            
+    except Exception as e:
+        st.error(f"❌ Error in generate_svg: {str(e)}")
+        st.error(f"📋 Traceback: {traceback.format_exc()}")
         return ""
 
 
 def display_svg_preview(svg_content):
-    """Display SVG preview in Streamlit."""
-    if svg_content:
-        st.markdown("### Preview")
-        st.components.v1.html(svg_content, height=400)
-    else:
-        st.warning("No preview available")
+    """Display SVG preview in Streamlit with multiple fallback methods."""
+    if not svg_content:
+        st.warning("⚠️ No SVG content available for preview")
+        return
+    
+    st.markdown("### 🔍 SVG Preview")
+    
+    # Method 1: Direct HTML rendering
+    try:
+        st.info("🎨 Rendering SVG using HTML component...")
+        st.markdown('<div style="background-color: white; padding: 10px; border-radius: 5px; border: 1px solid #ddd;">', unsafe_allow_html=True)
+        st.components.v1.html(svg_content, height=400, scrolling=True)
+        st.markdown('</div>', unsafe_allow_html=True)
+        st.success("✅ SVG rendered successfully")
+        
+    except Exception as e:
+        st.error(f"❌ HTML component failed: {str(e)}")
+        
+        # Method 2: Base64 embedded image fallback
+        try:
+            st.info("🔄 Trying base64 image fallback...")
+            
+            # Convert SVG to base64
+            svg_b64 = base64.b64encode(svg_content.encode('utf-8')).decode()
+            img_tag = f'<img src="data:image/svg+xml;base64,{svg_b64}" style="max-width: 100%; height: auto; background: white; border: 1px solid #ccc;"/>'
+            
+            st.markdown(
+                f'<div style="text-align: center; background-color: white; padding: 20px; border-radius: 5px;">{img_tag}</div>',
+                unsafe_allow_html=True
+            )
+            st.success("✅ SVG displayed via base64 fallback")
+            
+        except Exception as e2:
+            st.error(f"❌ Base64 fallback failed: {str(e2)}")
+            
+            # Method 3: Show raw SVG content
+            st.warning("⚠️ Showing raw SVG content instead:")
+            with st.expander("Raw SVG Content", expanded=True):
+                st.code(svg_content[:1000] + "..." if len(svg_content) > 1000 else svg_content, language="xml")
+    
+    # Always show SVG stats
+    with st.expander("📈 SVG Statistics", expanded=False):
+        st.text(f"Content length: {len(svg_content)} characters")
+        st.text(f"Contains <svg>: {'<svg' in svg_content}")
+        st.text(f"Contains <path>: {'<path' in svg_content}")
+        path_count = svg_content.count('<path')
+        st.text(f"Path elements: {path_count}")
+        if path_count == 0:
+            st.warning("⚠️ No <path> elements found in SVG - this may be why preview is empty")
 
 
 def display_metrics(metrics, paths=None):
@@ -357,21 +674,58 @@ def display_metrics(metrics, paths=None):
             )
             st.plotly_chart(path_fig, use_container_width=True)
         
-        # Quality analysis
+        # Enhanced Quality analysis
         if paths:
+            # Original quality analysis
             quality_analyzer = QualityAnalyzer()
             quality_analysis = quality_analyzer.analyze_path_quality(paths)
             
-            with st.expander("📊 Detailed Quality Analysis", expanded=False):
-                quality_report = quality_analyzer.create_quality_report(quality_analysis)
-                st.text(quality_report)
+            # Advanced quality analysis
+            advanced_analyzer = AdvancedQualityAnalyzer()
+            quality_report = advanced_analyzer.analyze_comprehensive(paths, binary_image, "pen_plotting")
+            
+            with st.expander("📊 Quality Analysis Report", expanded=False):
+                # Show quality grade and score prominently
+                grade = advanced_analyzer.get_quality_grade(quality_report.overall_score)
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("Quality Grade", grade, f"{quality_report.overall_score:.2f}/1.00")
+                with col2:
+                    st.metric("Smoothness", f"{quality_report.smoothness_score:.2f}")
+                with col3:
+                    st.metric("Connectivity", f"{quality_report.connectivity_score:.2f}")
+                
+                # Show recommendations
+                st.markdown("**💡 Recommendations:**")
+                for rec in quality_report.recommendations:
+                    st.markdown(f"- {rec}")
+                
+                # Detailed metrics in expandable section
+                with st.expander("Detailed Metrics"):
+                    formatted_report = advanced_analyzer.format_report(quality_report)
+                    st.text(formatted_report)
 
 
 def export_section(svg_content, paths, metrics):
-    """Enhanced export options section."""
-    if svg_content and paths:
-        st.markdown("### Export Options")
-        
+    """Enhanced export options section with better validation."""
+    st.markdown("### 📦 Export Options")
+    
+    # Validate inputs and show status
+    has_svg = bool(svg_content and svg_content.strip())
+    has_paths = bool(paths)
+    
+    col_status1, col_status2, col_status3 = st.columns(3)
+    with col_status1:
+        st.metric("SVG Content", "✅ Ready" if has_svg else "❌ Missing", 
+                 f"{len(svg_content)} chars" if has_svg else "0 chars")
+    with col_status2:
+        st.metric("Paths", "✅ Ready" if has_paths else "❌ Missing",
+                 f"{len(paths)} paths" if has_paths else "0 paths")
+    with col_status3:
+        st.metric("Metrics", "✅ Ready" if metrics else "❌ Missing",
+                 f"{metrics.get('processing_time', 0):.2f}s" if metrics else "N/A")
+    
+    if has_svg or has_paths:
         # Export format selection
         export_format = st.selectbox(
             "Export Format:",
@@ -385,9 +739,10 @@ def export_section(svg_content, paths, metrics):
             if export_format in ["SVG", "Combined Package"]:
                 # Canvas size options
                 st.subheader("Canvas Settings")
-                canvas_width = st.number_input("Width (mm)", value=210, min_value=50, max_value=500)
+                st.info("📐 Default: A3 Landscape (420×297mm). Also try: A4 Portrait (210×297mm), A4 Landscape (297×210mm)")
+                canvas_width = st.number_input("Width (mm)", value=420, min_value=50, max_value=500)
                 canvas_height = st.number_input("Height (mm)", value=297, min_value=50, max_value=500)
-                stroke_width = st.number_input("Stroke Width (mm)", value=0.5, min_value=0.1, max_value=5.0, step=0.1)
+                stroke_width = st.number_input("Stroke Width (mm)", value=0.1, min_value=0.1, max_value=5.0, step=0.1)
                 
                 # Regenerate SVG with custom settings
                 custom_exporter = SVGExporter(width=canvas_width, height=canvas_height)
@@ -471,6 +826,32 @@ def export_section(svg_content, paths, metrics):
                     file_name="optitrace_export.zip",
                     mime="application/zip"
                 )
+    
+    else:
+        st.warning("⚠️ No valid content available for export")
+        st.info("To generate exportable content:")
+        st.markdown("""1. Upload an image
+2. Adjust preprocessing parameters (threshold, inversion)
+3. Click 'Update Preview' to trace paths
+4. Try different engines if current one fails""")
+        
+        # Debug export options
+        if svg_content or paths or metrics:
+            with st.expander("🔍 Debug Export Options"):
+                if svg_content:
+                    st.download_button(
+                        "Download Raw SVG (Debug)",
+                        data=svg_content,
+                        file_name="debug_raw.svg",
+                        mime="image/svg+xml"
+                    )
+                if metrics:
+                    st.download_button(
+                        "Download Metrics (Debug)",
+                        data=str(metrics),
+                        file_name="debug_metrics.txt",
+                        mime="text/plain"
+                    )
 
 
 def engine_comparison_page():
@@ -488,7 +869,9 @@ def engine_comparison_page():
         image = Image.open(uploaded_file)
         image_array = np.array(image)
         
+        st.markdown('<div style="background-color: white; padding: 10px; border-radius: 5px; text-align: center;">', unsafe_allow_html=True)
         st.image(image, caption="Test Image", width=400)
+        st.markdown('</div>', unsafe_allow_html=True)
         
         if st.button("Run Comparison"):
             with st.spinner("Comparing engines..."):

@@ -47,7 +47,7 @@ class HybridEngine(TracingEngine):
             "cache_analysis": True,  # Cache image analysis results
             # Sub-engine configurations
             "centerline_config": {},
-            "contour_config": {},
+            "contour_config": {"contour_mode": "list"},  # Use list mode to capture nested shapes
             "potrace_config": {},
         }
     
