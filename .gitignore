@@ -192,6 +192,17 @@ temp/
 output/
 *.tmp
 
+# Test artifacts (prevent future clutter in root)
+# Keep organized tests in tests/ but ignore ad-hoc test files
+test_*.py
+debug_*.py
+quick_*.py
+fix_*.py
+
+# Temporary files
+*.temp
+*.temporary
+
 # Claude Code settings
 .claude/
 
