@@ -6,6 +6,14 @@ from skimage.morphology import skeletonize, thin
 from skimage.filters import gaussian
 import cv2
 
+# Graph-based skeleton analysis for efficient path extraction
+try:
+    import sknw
+    SKNW_AVAILABLE = True
+except ImportError:
+    SKNW_AVAILABLE = False
+    print("⚠️ sknw library not available - falling back to legacy path extraction")
+
 from .base import TracingEngine
 
 
@@ -141,14 +149,90 @@ class CenterlineEngine(TracingEngine):
         return paths
     
     def _extract_paths_from_skeleton(self, skeleton: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
-        """Extract continuous paths from skeletonized image with progress tracking."""
+        """Extract continuous paths from skeletonized image using graph-based approach.
+        
+        Uses sknw library for efficient skeleton network analysis when available,
+        with fallback to legacy component tracing for compatibility.
+        """
+        import time
+        start_time = time.time()
+        
+        print("🔍 Extracting paths from skeleton...")
+        
+        # Use graph-based approach if sknw is available
+        if SKNW_AVAILABLE:
+            try:
+                paths = self._extract_paths_with_sknw(skeleton, config)
+                total_time = time.time() - start_time
+                print(f"✅ Graph-based path extraction complete: {len(paths)} paths in {total_time:.3f}s")
+                return paths
+            except Exception as e:
+                print(f"⚠️ Graph-based extraction failed: {str(e)}")
+                print("   Falling back to legacy component tracing...")
+        
+        # Fallback to legacy approach
+        return self._extract_paths_legacy(skeleton, config)
+    
+    def _extract_paths_with_sknw(self, skeleton: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
+        """Extract paths using sknw graph-based skeleton network analysis.
+        
+        This is significantly faster and more robust than component tracing,
+        especially for complex interconnected skeletons.
+        """
+        import time
+        
+        # Build graph representation of skeleton
+        # Nodes represent junctions and endpoints, edges represent path segments
+        print("   Building skeleton graph with sknw...")
+        graph_start = time.time()
+        
+        # Use sknw to build the skeleton network graph
+        # ring=False: Don't force closed loops
+        # full=False: Use simplified graph structure for path extraction
+        graph = sknw.build_sknw(skeleton, ring=False, full=False)
+        
+        graph_time = time.time() - graph_start
+        print(f"   Graph built in {graph_time:.3f}s: {graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges")
+        
+        # Extract path coordinates from graph edges
+        paths = []
+        min_path_length = config.get("min_path_length", 10)
+        
+        for (start_node, end_node) in graph.edges():
+            # Each edge contains 'pts' attribute with the pixel coordinates of the path
+            edge_data = graph[start_node][end_node]
+            if 'pts' not in edge_data:
+                continue
+                
+            # Get path coordinates (in row, col format)
+            path_coords = edge_data['pts']
+            
+            # Skip very short paths
+            if len(path_coords) < min_path_length:
+                continue
+            
+            # Convert from (row, col) to (x, y) format
+            path = [(float(col), float(row)) for row, col in path_coords]
+            paths.append(path)
+        
+        print(f"   Extracted {len(paths)} paths from graph (min length: {min_path_length} pixels)")
+        return paths
+    
+    def _extract_paths_legacy(self, skeleton: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
+        """Legacy path extraction using connected component tracing.
+        
+        This is the original implementation kept for compatibility.
+        Performance may be poor on complex skeletons.
+        """
         import time
         
         paths = []
         start_time = time.time()
         
+        print("   Using legacy connected component approach...")
+        
         # Find connected components in skeleton
-        print("🔍 Finding connected components in skeleton...")
+        print("   Finding connected components in skeleton...")
         num_labels, labels = cv2.connectedComponents(skeleton)
         print(f"   Found {num_labels-1} connected components")
         
@@ -219,7 +303,7 @@ class CenterlineEngine(TracingEngine):
                 continue
         
         total_time = time.time() - start_time
-        print(f"✅ Path extraction complete: {len(paths)} paths from {processed} components in {total_time:.1f}s")
+        print(f"✅ Legacy path extraction complete: {len(paths)} paths from {processed} components in {total_time:.1f}s")
         if skipped > 0:
             print(f"   Skipped {skipped} small components")
         
