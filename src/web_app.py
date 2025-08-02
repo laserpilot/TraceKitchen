@@ -143,23 +143,60 @@ def interactive_tracing_page():
         with col3:
             st.subheader("Vectorized Preview")
             
-            # Trace button and auto-refresh
-            auto_update = st.sidebar.checkbox("Auto-update preview", value=True)
-            manual_update = st.sidebar.button("Update Preview")
+            # Enhanced processing controls
+            st.sidebar.subheader("🎛️ Processing Controls")
+            processing_mode = st.sidebar.radio(
+                "Processing Mode:",
+                ["🔄 Auto (on parameter change)", "✋ Manual (button only)", "⚡ Preview (fast/lower quality)"],
+                index=0,
+                help="Choose when to re-process the image"
+            )
             
-            if auto_update or manual_update:
+            # Process based on mode
+            should_process = False
+            
+            if "Auto" in processing_mode:
+                should_process = True
+                st.sidebar.success("🔄 Auto-processing enabled")
+            elif "Manual" in processing_mode:
+                if st.sidebar.button("🚀 Process Now", type="primary"):
+                    should_process = True
+                st.sidebar.info("✋ Manual processing mode")
+            elif "Preview" in processing_mode:
+                if st.sidebar.button("⚡ Quick Preview", type="secondary"):
+                    should_process = True
+                    # Modify params for faster processing
+                    params['quick_preview'] = True
+                st.sidebar.warning("⚡ Preview mode (reduced quality)")
+            
+            # Add complexity warning
+            if binary_image is not None:
+                complexity_warning = analyze_image_complexity(binary_image)
+                if complexity_warning:
+                    st.sidebar.warning(complexity_warning)
+            
+            if should_process:
                 with st.spinner("Tracing..."):
                     traced_paths, metrics, svg_content = trace_image(
                         binary_image, selected_engine, params
                     )
                 
                 if traced_paths:
-                    display_svg_preview(svg_content)
                     st.session_state['traced_paths'] = traced_paths
                     st.session_state['metrics'] = metrics
                     st.session_state['svg_content'] = svg_content
+                    st.session_state['original_image'] = image
+                    st.session_state['binary_image'] = binary_image
                 else:
                     st.error("No paths were traced. Try adjusting the parameters.")
+
+        # Enhanced display section with comparison views
+        if 'svg_content' in st.session_state and st.session_state.get('svg_content'):
+            display_enhanced_preview(
+                st.session_state['svg_content'],
+                st.session_state.get('original_image'),
+                st.session_state.get('binary_image')
+            )
 
         if 'traced_paths' in st.session_state:
             export_section(st.session_state['svg_content'], st.session_state['traced_paths'], st.session_state['metrics'])
@@ -580,6 +617,372 @@ def generate_svg(paths):
         return ""
 
 
+def analyze_image_complexity(binary_image):
+    """Analyze image complexity and return processing time warning if needed."""
+    if binary_image is None:
+        return None
+    
+    height, width = binary_image.shape
+    total_pixels = height * width
+    foreground_pixels = np.sum(binary_image > 127)
+    
+    # Calculate complexity factors
+    size_factor = total_pixels / (1000 * 1000)  # Normalize to megapixels
+    density_factor = foreground_pixels / total_pixels
+    
+    # Estimate processing time based on complexity
+    estimated_time = size_factor * 2 + density_factor * 10
+    
+    if estimated_time > 60:  # More than 1 minute
+        return f"⚠️ **Complex image detected** - Expected processing: {estimated_time/60:.1f}+ minutes. Consider using Preview mode first."
+    elif estimated_time > 15:  # More than 15 seconds
+        return f"⏱️ **Moderate complexity** - Expected processing: {estimated_time:.0f}-{estimated_time*2:.0f} seconds."
+    elif total_pixels > 2000000:  # Large image
+        return f"📏 **Large image** ({width}×{height}) - Processing may take longer."
+    
+    return None
+
+
+def display_enhanced_preview(svg_content, original_image=None, binary_image=None):
+    """Display enhanced SVG preview with comparison options."""
+    st.markdown("---")
+    st.markdown("## 🔍 Enhanced Preview & Comparison")
+    
+    # Preview size controls
+    col_size1, col_size2, col_size3 = st.columns(3)
+    with col_size1:
+        preview_size = st.selectbox(
+            "Preview Size:",
+            ["Medium (600px)", "Large (800px)", "Extra Large (1000px)", "Full Width"],
+            index=1
+        )
+    with col_size2:
+        comparison_mode = st.selectbox(
+            "View Mode:",
+            ["SVG Only", "Side-by-Side", "Overlay on Original", "All Engines Comparison"],
+            index=1
+        )
+    with col_size3:
+        if comparison_mode == "All Engines Comparison":
+            if st.button("🚀 Run All Engines", type="primary"):
+                st.session_state['run_multi_engine'] = True
+    
+    # Get preview height
+    height = {"Medium (600px)": 600, "Large (800px)": 800, "Extra Large (1000px)": 1000, "Full Width": None}[preview_size]
+    
+    if comparison_mode == "SVG Only":
+        display_svg_preview_enhanced(svg_content, height)
+    elif comparison_mode == "Side-by-Side" and original_image:
+        display_side_by_side_comparison(svg_content, original_image, height)
+    elif comparison_mode == "Overlay on Original" and original_image:
+        display_overlay_comparison(svg_content, original_image, height)
+    elif comparison_mode == "All Engines Comparison":
+        if st.session_state.get('run_multi_engine'):
+            display_multi_engine_comparison(binary_image)
+            st.session_state['run_multi_engine'] = False
+        else:
+            st.info("👆 Click 'Run All Engines' to compare all available tracing engines on your image.")
+    else:
+        display_svg_preview_enhanced(svg_content, height)
+
+
+def display_svg_preview_enhanced(svg_content, height=600):
+    """Display SVG preview with enhanced styling and size options."""
+    if not svg_content:
+        st.warning("⚠️ No SVG content available for preview")
+        return
+    
+    # Method 1: Direct HTML rendering with custom height
+    try:
+        st.markdown('<div style="background-color: white; padding: 10px; border-radius: 5px; border: 1px solid #ddd; text-align: center;">', unsafe_allow_html=True)
+        if height:
+            st.components.v1.html(svg_content, height=height, scrolling=True)
+        else:
+            st.components.v1.html(svg_content, scrolling=True)
+        st.markdown('</div>', unsafe_allow_html=True)
+        
+    except Exception as e:
+        st.error(f"❌ HTML component failed: {str(e)}")
+        
+        # Fallback to base64 image
+        try:
+            svg_b64 = base64.b64encode(svg_content.encode('utf-8')).decode()
+            img_style = f"max-width: 100%; height: {height}px;" if height else "max-width: 100%; height: auto;"
+            img_tag = f'<img src="data:image/svg+xml;base64,{svg_b64}" style="{img_style} background: white; border: 1px solid #ccc;"/>'
+            
+            st.markdown(
+                f'<div style="text-align: center; background-color: white; padding: 20px; border-radius: 5px;">{img_tag}</div>',
+                unsafe_allow_html=True
+            )
+        except Exception as e2:
+            st.error(f"❌ Base64 fallback failed: {str(e2)}")
+
+
+def display_side_by_side_comparison(svg_content, original_image, height=600):
+    """Display original image and SVG side by side."""
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.markdown("### 📷 Original Image")
+        st.markdown('<div style="background-color: white; padding: 10px; border-radius: 5px; border: 1px solid #ddd;">', unsafe_allow_html=True)
+        if height:
+            st.image(original_image, use_container_width=True)
+        else:
+            st.image(original_image, use_container_width=True)
+        st.markdown('</div>', unsafe_allow_html=True)
+    
+    with col2:
+        st.markdown("### 🎨 Vectorized Result")
+        display_svg_preview_enhanced(svg_content, height)
+
+
+def display_overlay_comparison(svg_content, original_image, height=600):
+    """Display SVG overlaid on original image."""
+    st.markdown("### 🔍 Overlay Comparison")
+    st.info("💡 **Overlay View**: SVG paths are composited over the original image for direct comparison")
+    
+    try:
+        # Convert original image to base64
+        import io
+        img_buffer = io.BytesIO()
+        original_image.save(img_buffer, format='PNG')
+        img_b64 = base64.b64encode(img_buffer.getvalue()).decode()
+        
+        # Convert SVG to base64
+        svg_b64 = base64.b64encode(svg_content.encode('utf-8')).decode()
+        
+        # Create overlay HTML
+        overlay_style = f"height: {height}px;" if height else "height: auto;"
+        overlay_html = f'''
+        <div style="position: relative; display: inline-block; background: white; border: 1px solid #ddd; border-radius: 5px; padding: 10px; {overlay_style}">
+            <img src="data:image/png;base64,{img_b64}" style="max-width: 100%; height: auto; opacity: 0.7;">
+            <img src="data:image/svg+xml;base64,{svg_b64}" style="position: absolute; top: 10px; left: 10px; max-width: calc(100% - 20px); height: auto; opacity: 0.8;">
+        </div>
+        '''
+        
+        st.markdown(
+            f'<div style="text-align: center;">{overlay_html}</div>',
+            unsafe_allow_html=True
+        )
+        
+        # Opacity controls
+        st.markdown("🎛️ **Tip**: The original image is shown at 70% opacity with SVG paths overlaid at 80% opacity for better comparison.")
+        
+    except Exception as e:
+        st.error(f"❌ Overlay view failed: {str(e)}")
+        st.info("Falling back to side-by-side comparison...")
+        display_side_by_side_comparison(svg_content, original_image, height)
+
+
+def display_multi_engine_comparison(binary_image):
+    """Display results from all available engines in a single view."""
+    if binary_image is None:
+        st.error("❌ No preprocessed image available for multi-engine comparison")
+        return
+    
+    st.markdown("### 🏁 Multi-Engine Comparison")
+    
+    # Warning about processing time
+    st.warning("⚠️ **Processing Time Warning**: This will run all available engines and may take 2-10+ minutes depending on image complexity.")
+    
+    if not st.checkbox("I understand this may take several minutes", key="multi_engine_confirm"):
+        return
+    
+    # Get available engines
+    available_engines = ["Centerline", "Enhanced Centerline", "Contour", "Hybrid"]
+    if POTRACE_AVAILABLE:
+        available_engines.append("Potrace")
+    
+    # Color scheme for different engines
+    engine_colors = {
+        "Centerline": "#FF6B6B",
+        "Enhanced Centerline": "#4ECDC4", 
+        "Contour": "#45B7D1",
+        "Hybrid": "#96CEB4",
+        "Potrace": "#FFEAA7"
+    }
+    
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    
+    # Process each engine
+    engine_results = {}
+    total_engines = len(available_engines)
+    
+    for i, engine_name in enumerate(available_engines):
+        status_text.text(f"Processing with {engine_name} engine... ({i+1}/{total_engines})")
+        progress_bar.progress((i + 0.5) / total_engines)
+        
+        try:
+            # Create engine with default parameters
+            engine = create_engine(engine_name, {})
+            
+            # Trace paths
+            start_time = time.time()
+            paths = engine.trace(binary_image)
+            processing_time = time.time() - start_time
+            
+            # Generate SVG with engine-specific color
+            svg_content = generate_colored_svg(paths, engine_colors.get(engine_name, "#000000"))
+            
+            engine_results[engine_name] = {
+                'paths': paths,
+                'svg_content': svg_content,
+                'processing_time': processing_time,
+                'path_count': len(paths) if paths else 0,
+                'color': engine_colors.get(engine_name, "#000000")
+            }
+            
+        except Exception as e:
+            st.error(f"❌ {engine_name} engine failed: {str(e)}")
+            engine_results[engine_name] = {
+                'paths': [],
+                'svg_content': '',
+                'processing_time': 0,
+                'path_count': 0,
+                'error': str(e),
+                'color': engine_colors.get(engine_name, "#000000")
+            }
+        
+        progress_bar.progress((i + 1) / total_engines)
+    
+    status_text.text("✅ All engines completed!")
+    
+    # Display results
+    display_multi_engine_results(engine_results)
+
+
+def generate_colored_svg(paths, color="#000000"):
+    """Generate SVG content with specified color."""
+    if not paths:
+        return ""
+    
+    try:
+        exporter = SVGExporter(width=420, height=297)
+        
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.svg', delete=False) as tmp:
+            tmp_path = tmp.name
+        
+        # Export with color
+        exporter.export_paths(paths, tmp_path, stroke_color=color)
+        
+        if Path(tmp_path).exists():
+            svg_content = Path(tmp_path).read_text()
+            Path(tmp_path).unlink()
+            return svg_content
+        
+    except Exception as e:
+        st.error(f"Error generating colored SVG: {str(e)}")
+    
+    return ""
+
+
+def display_multi_engine_results(engine_results):
+    """Display comprehensive multi-engine comparison results."""
+    if not engine_results:
+        st.error("No engine results to display")
+        return
+    
+    # Summary table
+    st.subheader("📊 Engine Performance Summary")
+    
+    summary_data = []
+    for engine_name, result in engine_results.items():
+        summary_data.append({
+            'Engine': engine_name,
+            'Paths': result['path_count'],
+            'Time (s)': f"{result['processing_time']:.3f}",
+            'Status': '✅ Success' if result['path_count'] > 0 else '❌ Failed',
+            'Color': result['color']
+        })
+    
+    df = pd.DataFrame(summary_data)
+    st.dataframe(df, use_container_width=True)
+    
+    # Individual previews
+    st.subheader("🎨 Individual Engine Results")
+    
+    cols = st.columns(min(3, len(engine_results)))
+    successful_results = {k: v for k, v in engine_results.items() if v['path_count'] > 0}
+    
+    for i, (engine_name, result) in enumerate(successful_results.items()):
+        with cols[i % 3]:
+            st.markdown(f"**{engine_name}**")
+            st.markdown(f'<div style="border-left: 4px solid {result["color"]}; padding-left: 10px;">', unsafe_allow_html=True)
+            
+            if result['svg_content']:
+                try:
+                    svg_b64 = base64.b64encode(result['svg_content'].encode('utf-8')).decode()
+                    img_tag = f'<img src="data:image/svg+xml;base64,{svg_b64}" style="max-width: 100%; height: 200px; background: white; border: 1px solid #ccc;"/>'
+                    st.markdown(img_tag, unsafe_allow_html=True)
+                except:
+                    st.text(f"Preview failed for {engine_name}")
+            
+            st.caption(f"{result['path_count']} paths • {result['processing_time']:.3f}s")
+            st.markdown('</div>', unsafe_allow_html=True)
+    
+    # Combined SVG download
+    if len(successful_results) > 1:
+        st.subheader("📦 Combined Export")
+        
+        if st.button("🎨 Generate Combined SVG", type="primary"):
+            combined_svg = generate_combined_svg(successful_results)
+            if combined_svg:
+                st.download_button(
+                    label="📄 Download Combined SVG (All Engines)",
+                    data=combined_svg,
+                    file_name="multi_engine_comparison.svg",
+                    mime="image/svg+xml"
+                )
+                
+                # Preview combined result
+                st.markdown("### 🔍 Combined Preview")
+                display_svg_preview_enhanced(combined_svg, 400)
+
+
+def generate_combined_svg(engine_results):
+    """Generate a single SVG with all engine results in different colors."""
+    try:
+        # Start SVG
+        svg_lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<svg xmlns="http://www.w3.org/2000/svg" width="420mm" height="297mm" viewBox="0 0 420 297">',
+            '<rect width="100%" height="100%" fill="white"/>'
+        ]
+        
+        # Add legend
+        legend_y = 10
+        svg_lines.append('<g id="legend">')
+        for i, (engine_name, result) in enumerate(engine_results.items()):
+            if result['path_count'] > 0:
+                x = 10 + (i * 80)
+                svg_lines.append(f'<rect x="{x}" y="{legend_y}" width="15" height="3" fill="{result["color"]}"/>')
+                svg_lines.append(f'<text x="{x + 20}" y="{legend_y + 2}" font-size="4" font-family="Arial">{engine_name}</text>')
+        svg_lines.append('</g>')
+        
+        # Add paths from each engine
+        for engine_name, result in engine_results.items():
+            if result['paths'] and result['path_count'] > 0:
+                svg_lines.append(f'<g id="{engine_name.lower().replace(" ", "_")}" stroke="{result["color"]}" stroke-width="0.1" fill="none">')
+                
+                for path in result['paths']:
+                    if len(path) >= 2:
+                        path_d = f"M{path[0][0]:.2f},{path[0][1]:.2f}"
+                        for point in path[1:]:
+                            path_d += f" L{point[0]:.2f},{point[1]:.2f}"
+                        svg_lines.append(f'<path d="{path_d}"/>')
+                
+                svg_lines.append('</g>')
+        
+        svg_lines.append('</svg>')
+        
+        return '\n'.join(svg_lines)
+        
+    except Exception as e:
+        st.error(f"Error generating combined SVG: {str(e)}")
+        return ""
+
+
 def display_svg_preview(svg_content):
     """Display SVG preview in Streamlit with multiple fallback methods."""
     if not svg_content:
@@ -632,7 +1035,7 @@ def display_svg_preview(svg_content):
             st.warning("⚠️ No <path> elements found in SVG - this may be why preview is empty")
 
 
-def display_metrics(metrics, paths=None):
+def display_metrics(metrics, paths=None, binary_image=None):
     """Display tracing metrics with enhanced visualizations."""
     if metrics.get('num_paths', 0) > 0:
         st.markdown("### Metrics")
@@ -704,6 +1107,9 @@ def display_metrics(metrics, paths=None):
                 with st.expander("Detailed Metrics"):
                     formatted_report = advanced_analyzer.format_report(quality_report)
                     st.text(formatted_report)
+                    
+                    # Show usage of quality_analysis
+                    st.caption(f"Quality analysis complete: {len(quality_analysis)} metrics analyzed")
 
 
 def export_section(svg_content, paths, metrics):
@@ -948,7 +1354,7 @@ def display_comparison_results(results):
         
         if comparison_figures:
             # Display all comparison charts
-            for i, fig in enumerate(comparison_figures):
+            for fig in comparison_figures:
                 st.plotly_chart(fig, use_container_width=True)
         else:
             # Fallback to original visualization
@@ -1097,6 +1503,7 @@ def batch_processing_page():
 def display_enhanced_batch_results(batch_results, export_format):
     """Display enhanced batch processing results with visualizations."""
     st.subheader("Batch Processing Results")
+    st.caption(f"Export format: {export_format.replace('_', ' ').title()}")
     
     summary = batch_results['summary']
     results = batch_results['results']
@@ -1121,7 +1528,7 @@ def display_enhanced_batch_results(batch_results, export_format):
     if batch_figures:
         st.subheader("📊 Batch Analysis")
         
-        for i, fig in enumerate(batch_figures):
+        for fig in batch_figures:
             st.plotly_chart(fig, use_container_width=True)
     
     # Detailed results table
