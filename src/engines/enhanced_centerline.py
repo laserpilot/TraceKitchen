@@ -313,9 +313,20 @@ class EnhancedCenterlineEngine(TracingEngine):
         
         # Adaptive threshold range based on image characteristics
         img_min, img_max = image.min(), image.max()
+        img_mean = image.mean()
+        img_std = image.std()
         img_range = img_max - img_min
         
-        if img_range < 100:  # Low contrast image, adjust thresholds
+        print(f"📊 Image analysis: min={img_min:.1f}, max={img_max:.1f}, mean={img_mean:.1f}, std={img_std:.1f}")
+        
+        # For heavily preprocessed images, use data-driven threshold selection
+        if img_range < 50 or img_std < 20:  # Very low contrast/variance
+            print("⚠️ Low contrast/variance detected - using data-driven thresholds")
+            # Use percentiles of the image for threshold selection
+            thresholds_pct = np.percentile(image.flatten(), [10, 25, 50, 75, 90])
+            threshold_min, threshold_max = thresholds_pct[0], thresholds_pct[-1]
+            print(f"📊 Percentile-based thresholds: {threshold_min:.0f}-{threshold_max:.0f}")
+        elif img_range < 100:  # Low contrast image, adjust thresholds
             # Use adaptive range based on actual image values
             margin = max(10, img_range * 0.2)
             adaptive_min = max(0, img_min + margin)
@@ -324,6 +335,12 @@ class EnhancedCenterlineEngine(TracingEngine):
             if adaptive_max > adaptive_min:
                 threshold_min, threshold_max = adaptive_min, adaptive_max
                 print(f"📊 Adaptive thresholds: {threshold_min:.0f}-{threshold_max:.0f} (image range: {img_min}-{img_max})")
+        else:
+            # For normal contrast images, use mean-centered range
+            margin = min(50, img_std)
+            threshold_min = max(img_min, img_mean - margin)
+            threshold_max = min(img_max, img_mean + margin)
+            print(f"📊 Mean-centered thresholds: {threshold_min:.0f}-{threshold_max:.0f} (mean ± {margin:.0f})")
         
         # Limit steps for large images to prevent hanging
         if image.size > 1000000:  # > 1M pixels
@@ -374,7 +391,7 @@ class EnhancedCenterlineEngine(TracingEngine):
                 backup_fg = fg_below
                 backup_pct = fg_below_pct
             
-            # Choose thresholding direction
+            # Choose thresholding direction with better handling of edge cases
             if 0.1 <= preferred_pct <= 50:  # Preferred direction gives reasonable foreground
                 binary_image = binary_image_below if preferred_direction == "below" else binary_image_above
                 fg_pixels = preferred_fg
@@ -384,20 +401,28 @@ class EnhancedCenterlineEngine(TracingEngine):
                 fg_pixels = backup_fg
                 direction = backup_direction
             else:
-                # If neither is reasonable, pick the one with fewer pixels (likely the lines)
-                if fg_above < fg_below and fg_above > 0:
+                # If both directions give extreme results, try to pick the better one
+                print(f"   ⚠️ Extreme thresholding results: above={fg_above_pct:.1f}%, below={fg_below_pct:.1f}%")
+                
+                # If one direction gives much less foreground (but still some), prefer it
+                if fg_above_pct < fg_below_pct and fg_above > image.size * 0.001:  # At least 0.1% foreground
                     binary_image = binary_image_above
                     fg_pixels = fg_above
                     direction = "above"
-                elif fg_below > 0:
+                elif fg_below_pct < fg_above_pct and fg_below > image.size * 0.001:  # At least 0.1% foreground
                     binary_image = binary_image_below
                     fg_pixels = fg_below
                     direction = "below"
-                else:
-                    # Last resort - pick above
+                elif fg_above > 0:
+                    # Last resort - pick above if it has any pixels
                     binary_image = binary_image_above
                     fg_pixels = fg_above
                     direction = "above"
+                else:
+                    # Very last resort - pick below
+                    binary_image = binary_image_below
+                    fg_pixels = fg_below
+                    direction = "below"
             
             print(f"   📊 Threshold {int(threshold)} ({direction}): {fg_pixels} pixels ({fg_pixels/image.size*100:.1f}%)")
             
@@ -436,6 +461,32 @@ class EnhancedCenterlineEngine(TracingEngine):
             print(f"✅ Multi-threshold complete: {len(best_paths)} paths, best threshold: {int(best_threshold)}")
         else:
             print(f"❌ Multi-threshold failed: No valid results from any threshold")
+            
+            # Fallback: Try with simpler preprocessing
+            print("🔄 Trying fallback with simpler preprocessing...")
+            try:
+                # Use basic grayscale conversion and simple threshold
+                if len(image.shape) == 3:
+                    simple_gray = np.mean(image, axis=2).astype(np.uint8)
+                else:
+                    simple_gray = image.astype(np.uint8)
+                
+                # Try a few simple thresholds
+                for simple_thresh in [50, 127, 200]:
+                    binary_simple = (simple_gray > simple_thresh).astype(np.uint8) * 255
+                    fg_pct = np.sum(binary_simple > 0) / binary_simple.size * 100
+                    
+                    if 1.0 <= fg_pct <= 30.0:  # Reasonable foreground percentage
+                        print(f"   🎯 Trying simple threshold {simple_thresh} ({fg_pct:.1f}% foreground)")
+                        fallback_paths = self._trace_with_threshold(binary_simple, config)
+                        
+                        if fallback_paths:
+                            print(f"   ✅ Fallback successful: {len(fallback_paths)} paths")
+                            return fallback_paths
+                
+                print("   ❌ Fallback also failed")
+            except Exception as e:
+                print(f"   ❌ Fallback error: {str(e)}")
         
         return best_paths
     
