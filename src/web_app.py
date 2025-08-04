@@ -191,9 +191,10 @@ def interactive_tracing_page():
                     st.error("No paths were traced. Try adjusting the parameters.")
 
         # Enhanced display section with comparison views
-        if 'svg_content' in st.session_state and st.session_state.get('svg_content'):
+        if 'traced_paths' in st.session_state and st.session_state.get('traced_paths'):
+            # Generate SVG with current stroke width from the enhanced preview UI
             display_enhanced_preview(
-                st.session_state['svg_content'],
+                st.session_state['traced_paths'],  # Pass paths instead of svg_content
                 st.session_state.get('original_image'),
                 st.session_state.get('binary_image')
             )
@@ -546,7 +547,7 @@ def create_engine(engine_name, params):
         return CenterlineEngine()
 
 
-def generate_svg(paths):
+def generate_svg(paths, stroke_width=0.08):
     """Generate SVG content from paths with detailed error handling."""
     if not paths:
         st.warning("⚠️ No paths provided to generate_svg")
@@ -564,7 +565,7 @@ def generate_svg(paths):
         
         # Export paths with error handling
         try:
-            exporter.export_paths(paths, tmp_path)
+            exporter.export_paths(paths, tmp_path, stroke_width=stroke_width)
             st.success(f"✅ SVG exported to temporary file: {tmp_path}")
         except Exception as e:
             st.error(f"❌ Failed to export paths: {str(e)}")
@@ -643,7 +644,7 @@ def analyze_image_complexity(binary_image):
     return None
 
 
-def display_enhanced_preview(svg_content, original_image=None, binary_image=None):
+def display_enhanced_preview(paths, original_image=None, binary_image=None):
     """Display enhanced SVG preview with comparison options."""
     st.markdown("---")
     st.markdown("## 🔍 Enhanced Preview & Comparison")
@@ -667,6 +668,25 @@ def display_enhanced_preview(svg_content, original_image=None, binary_image=None
             if st.button("🚀 Run All Engines", type="primary"):
                 st.session_state['run_multi_engine'] = True
     
+    # Add stroke width control for all preview modes
+    st.markdown("### 🖊️ Display Settings")
+    col_stroke1, col_stroke2 = st.columns(2)
+    with col_stroke1:
+        preview_stroke_width = st.slider(
+            "Preview Stroke Width (mm):",
+            min_value=0.01,
+            max_value=2.0,
+            value=0.08,
+            step=0.01,
+            help="Controls line thickness in preview and download"
+        )
+    with col_stroke2:
+        st.metric("Current Setting", f"{preview_stroke_width:.2f}mm", 
+                 "Applies to both preview and downloads")
+    
+    # Generate SVG content with current stroke width
+    svg_content = generate_svg(paths, stroke_width=preview_stroke_width)
+    
     # Get preview height
     height = {"Medium (600px)": 600, "Large (800px)": 800, "Extra Large (1000px)": 1000, "Full Width": None}[preview_size]
     
@@ -678,7 +698,7 @@ def display_enhanced_preview(svg_content, original_image=None, binary_image=None
         display_overlay_comparison(svg_content, original_image, height)
     elif comparison_mode == "All Engines Comparison":
         if st.session_state.get('run_multi_engine'):
-            display_multi_engine_comparison(binary_image)
+            display_multi_engine_comparison(binary_image, preview_stroke_width)
             st.session_state['run_multi_engine'] = False
         else:
             st.info("👆 Click 'Run All Engines' to compare all available tracing engines on your image.")
@@ -774,7 +794,7 @@ def display_overlay_comparison(svg_content, original_image, height=600):
         display_side_by_side_comparison(svg_content, original_image, height)
 
 
-def display_multi_engine_comparison(binary_image):
+def display_multi_engine_comparison(binary_image, stroke_width=0.08):
     """Display results from all available engines in a single view."""
     if binary_image is None:
         st.error("❌ No preprocessed image available for multi-engine comparison")
@@ -823,7 +843,7 @@ def display_multi_engine_comparison(binary_image):
             processing_time = time.time() - start_time
             
             # Generate SVG with engine-specific color
-            svg_content = generate_colored_svg(paths, engine_colors.get(engine_name, "#000000"))
+            svg_content = generate_colored_svg(paths, engine_colors.get(engine_name, "#000000"), stroke_width)
             
             engine_results[engine_name] = {
                 'paths': paths,
@@ -852,8 +872,8 @@ def display_multi_engine_comparison(binary_image):
     display_multi_engine_results(engine_results)
 
 
-def generate_colored_svg(paths, color="#000000"):
-    """Generate SVG content with specified color."""
+def generate_colored_svg(paths, color="#000000", stroke_width=0.08):
+    """Generate SVG content with specified color and stroke width."""
     if not paths:
         return ""
     
@@ -863,8 +883,8 @@ def generate_colored_svg(paths, color="#000000"):
         with tempfile.NamedTemporaryFile(mode='w', suffix='.svg', delete=False) as tmp:
             tmp_path = tmp.name
         
-        # Export with color
-        exporter.export_paths(paths, tmp_path, stroke_color=color)
+        # Export with color and configurable stroke width
+        exporter.export_paths(paths, tmp_path, stroke_color=color, stroke_width=stroke_width)
         
         if Path(tmp_path).exists():
             svg_content = Path(tmp_path).read_text()
@@ -926,7 +946,7 @@ def display_multi_engine_results(engine_results):
         st.subheader("📦 Combined Export")
         
         if st.button("🎨 Generate Combined SVG", type="primary"):
-            combined_svg = generate_combined_svg(successful_results)
+            combined_svg = generate_combined_svg(successful_results, stroke_width)
             if combined_svg:
                 st.download_button(
                     label="📄 Download Combined SVG (All Engines)",
@@ -940,7 +960,7 @@ def display_multi_engine_results(engine_results):
                 display_svg_preview_enhanced(combined_svg, 400)
 
 
-def generate_combined_svg(engine_results):
+def generate_combined_svg(engine_results, stroke_width=0.08):
     """Generate a single SVG with all engine results in different colors."""
     try:
         # Start SVG
@@ -963,7 +983,7 @@ def generate_combined_svg(engine_results):
         # Add paths from each engine
         for engine_name, result in engine_results.items():
             if result['paths'] and result['path_count'] > 0:
-                svg_lines.append(f'<g id="{engine_name.lower().replace(" ", "_")}" stroke="{result["color"]}" stroke-width="0.1" fill="none">')
+                svg_lines.append(f'<g id="{engine_name.lower().replace(" ", "_")}" stroke="{result["color"]}" stroke-width="{stroke_width:.3f}mm" fill="none">')
                 
                 for path in result['paths']:
                     if len(path) >= 2:

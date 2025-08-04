@@ -66,7 +66,10 @@ class SVGExporter:
         path_group = dwg.g(id="paths")
         path_group.attribs["fill"] = "none"
         path_group.attribs["stroke"] = stroke_color
+        
+        # Always use millimeter units for consistent sizing
         path_group.attribs["stroke-width"] = f"{stroke_width}mm"
+            
         path_group.attribs["stroke-linecap"] = "round"
         path_group.attribs["stroke-linejoin"] = "round"
         
