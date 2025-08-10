@@ -27,8 +27,8 @@ class CenterlineEngine(TracingEngine):
             "min_path_length": 10,         # Minimum path length in pixels
             "douglas_peucker_epsilon": 1.0, # Path simplification tolerance
             "skeleton_method": "skeletonize", # 'skeletonize' or 'thin'
-            "connect_endpoints": True,      # Attempt to connect nearby endpoints
-            "endpoint_distance": 5.0,      # Maximum distance to connect endpoints
+            "connect_endpoints": False,     # Attempt to connect nearby endpoints (disabled by default for complex drawings)
+            "endpoint_distance": 2.0,      # Maximum distance to connect endpoints (reduced for precision)
             "max_dimension": 2048          # Downsample images larger than this
         }
     
@@ -125,11 +125,11 @@ class CenterlineEngine(TracingEngine):
             simplified_points = sum(len(path) for path in paths)
             print(f"   Simplified from {original_points:,} to {simplified_points:,} points")
         
-        # Connect nearby endpoints if requested
+        # Connect nearby endpoints if requested (disabled by default to prevent spurious connections)
         if config["connect_endpoints"] and len(paths) > 1:
             print(f"🔗 Connecting nearby endpoints (distance={config['endpoint_distance']})...")
             original_path_count = len(paths)
-            paths = self._connect_endpoints(paths, config["endpoint_distance"])
+            paths = self._connect_endpoints_conservative(paths, config["endpoint_distance"])
             connected_path_count = len(paths)
             print(f"   Connected paths: {original_path_count} -> {connected_path_count}")
         
@@ -475,3 +475,130 @@ class CenterlineEngine(TracingEngine):
         
         # Filter out empty paths
         return [path for path in merged_paths if path]
+    
+    def _connect_endpoints_conservative(self, paths: List[List[Tuple[float, float]]], max_distance: float) -> List[List[Tuple[float, float]]]:
+        """Connect nearby endpoints with conservative validation to prevent spurious connections."""
+        if len(paths) < 2:
+            return paths
+        
+        # Find all endpoints with their path directions
+        endpoints = []
+        for i, path in enumerate(paths):
+            if len(path) >= 2:
+                # Calculate direction vectors for start and end of path
+                start_dir = self._get_path_direction(path, from_start=True)
+                end_dir = self._get_path_direction(path, from_start=False)
+                
+                endpoints.append((i, 0, path[0], start_dir))   # Start of path with direction
+                endpoints.append((i, -1, path[-1], end_dir))   # End of path with direction
+        
+        # Find valid connections with angle validation
+        connections = []
+        used_endpoints = set()
+        
+        for i, (path_i, pos_i, point_i, dir_i) in enumerate(endpoints):
+            if i in used_endpoints:
+                continue
+                
+            for j, (path_j, pos_j, point_j, dir_j) in enumerate(endpoints[i+1:], i+1):
+                if j in used_endpoints or path_i == path_j:
+                    continue
+                
+                # Calculate distance
+                distance = np.sqrt((point_i[0] - point_j[0])**2 + (point_i[1] - point_j[1])**2)
+                
+                if distance <= max_distance:
+                    # Validate connection angle - directions should be roughly aligned or opposite
+                    angle_valid = self._validate_connection_angle(dir_i, dir_j, pos_i, pos_j)
+                    
+                    if angle_valid:
+                        connections.append((i, j, path_i, pos_i, path_j, pos_j))
+                        used_endpoints.add(i)
+                        used_endpoints.add(j)
+                        break
+        
+        # Apply connections by merging paths (same logic as original)
+        merged_paths = list(paths)
+        path_mapping = {i: i for i in range(len(paths))}
+        
+        for _, _, path_i, pos_i, path_j, pos_j in connections:
+            # Get current path indices after previous merges
+            actual_i = path_mapping.get(path_i, path_i)
+            actual_j = path_mapping.get(path_j, path_j)
+            
+            if actual_i >= len(merged_paths) or actual_j >= len(merged_paths):
+                continue
+                
+            path_a = merged_paths[actual_i]
+            path_b = merged_paths[actual_j]
+            
+            if not path_a or not path_b:
+                continue
+            
+            # Merge paths based on endpoint positions
+            if pos_i == 0 and pos_j == 0:
+                # Connect start to start - reverse one path
+                merged = list(reversed(path_a)) + path_b
+            elif pos_i == 0 and pos_j == -1:
+                # Connect start to end
+                merged = path_b + path_a
+            elif pos_i == -1 and pos_j == 0:
+                # Connect end to start
+                merged = path_a + path_b
+            else:  # pos_i == -1 and pos_j == -1
+                # Connect end to end - reverse one path
+                merged = path_a + list(reversed(path_b))
+            
+            # Replace first path with merged result, mark second as empty
+            merged_paths[actual_i] = merged
+            merged_paths[actual_j] = []
+            
+            # Update mapping for any future references to path_j
+            for k in path_mapping:
+                if path_mapping[k] == actual_j:
+                    path_mapping[k] = actual_i
+        
+        # Filter out empty paths
+        return [path for path in merged_paths if path]
+    
+    def _get_path_direction(self, path: List[Tuple[float, float]], from_start: bool = True) -> Tuple[float, float]:
+        """Get normalized direction vector from start or end of path."""
+        if len(path) < 2:
+            return (0.0, 0.0)
+        
+        if from_start:
+            # Direction from first to second point
+            p1, p2 = path[0], path[1] if len(path) > 1 else path[0]
+        else:
+            # Direction from second-to-last to last point
+            p1, p2 = path[-2] if len(path) > 1 else path[-1], path[-1]
+        
+        # Calculate direction vector
+        dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+        
+        # Normalize
+        length = np.sqrt(dx*dx + dy*dy)
+        if length > 0:
+            return (dx/length, dy/length)
+        else:
+            return (0.0, 0.0)
+    
+    def _validate_connection_angle(self, dir1: Tuple[float, float], dir2: Tuple[float, float], 
+                                 pos1: int, pos2: int) -> bool:
+        """Validate that two endpoints can be connected based on their directions."""
+        # For connecting endpoints, the directions should be roughly aligned
+        # pos1/pos2: 0 = start of path, -1 = end of path
+        
+        # Calculate dot product to measure alignment
+        dot_product = dir1[0] * dir2[0] + dir1[1] * dir2[1]
+        
+        # Connection rules based on endpoint positions:
+        if pos1 == 0 and pos2 == 0:
+            # Start to start - directions should be opposite (dot product < 0)
+            return dot_product < -0.5  # cos(120°) ≈ -0.5, allows some angle variation
+        elif pos1 == -1 and pos2 == -1:
+            # End to end - directions should be opposite
+            return dot_product < -0.5
+        else:
+            # Start to end or end to start - directions should be aligned (dot product > 0)
+            return dot_product > 0.5  # cos(60°) ≈ 0.5, allows some angle variation

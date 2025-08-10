@@ -7,6 +7,7 @@ import json
 
 from preprocessing.image_prep import ImagePreprocessor
 from engines.centerline import CenterlineEngine
+from engines.simple_centerline import SimpleCenterlineEngine
 from engines.weighted_centerline import WeightedCenterlineEngine
 from engines.contour import ContourEngine
 from engines.hybrid import HybridEngine
@@ -25,7 +26,7 @@ except ImportError:
 @click.option('--output', '-o', type=click.Path(path_type=Path), 
               help='Output SVG file path (default: input_name.svg)')
 @click.option('--engine', '-e', default='hybrid', 
-              type=click.Choice(['centerline', 'weighted', 'contour', 'potrace', 'hybrid']),
+              type=click.Choice(['centerline', 'simple_centerline', 'weighted', 'contour', 'potrace', 'hybrid']),
               help='Tracing engine to use')
 @click.option('--threshold', '-t', default=127, type=int,
               help='Binary threshold (0-255)')
@@ -120,6 +121,12 @@ def trace(input_path, output, engine, threshold, invert, smoothing,
             )
         elif engine == 'centerline':
             tracing_engine = CenterlineEngine(
+                smoothing_sigma=smoothing,
+                min_path_length=min_length,
+                douglas_peucker_epsilon=simplify
+            )
+        elif engine == 'simple_centerline':
+            tracing_engine = SimpleCenterlineEngine(
                 smoothing_sigma=smoothing,
                 min_path_length=min_length,
                 douglas_peucker_epsilon=simplify
@@ -276,6 +283,7 @@ def engines():
     # Define engines to show
     engine_classes = [
         CenterlineEngine,
+        SimpleCenterlineEngine,
         WeightedCenterlineEngine,
         ContourEngine,
         HybridEngine

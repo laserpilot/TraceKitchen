@@ -15,7 +15,7 @@ class ContourEngine(TracingEngine):
     def get_default_config(self) -> Dict[str, Any]:
         """Get default configuration parameters."""
         return {
-            "contour_mode": "list",  # "external", "list", "ccomp", "tree" - list gets all contours including nested
+            "contour_mode": "list",  # "external", "list", "ccomp", "tree" - list gets all contours including interior ones
             "contour_method": "simple",  # "none", "simple", "tc89_l1", "tc89_kcos"
             "min_contour_area": 50,  # Minimum contour area in pixels
             "smoothing_sigma": 1.0,  # Gaussian smoothing before contour detection
@@ -23,9 +23,11 @@ class ContourEngine(TracingEngine):
             "apply_closing": True,  # Apply morphological closing to fill gaps
             "apply_opening": True,  # Apply morphological opening to remove noise
             "douglas_peucker_epsilon": 2.0,  # Path simplification tolerance
-            "connect_nearby_contours": True,  # Connect nearby contour endpoints
-            "connection_distance": 10.0,  # Maximum distance to connect contours
+            "connect_nearby_contours": False,  # Connect nearby contour endpoints (disabled for line drawings)
+            "connection_distance": 5.0,  # Maximum distance to connect contours (reduced)
             "outline_only": True,  # Extract only shape outlines (not filled areas)
+            "line_drawing_mode": True,  # Optimize for line drawings
+            "min_contour_area": 20,  # Smaller minimum area for line drawings
         }
     
     def trace(self, image: np.ndarray) -> List[List[Tuple[float, float]]]:
@@ -169,17 +171,26 @@ class ContourEngine(TracingEngine):
             Filtered list of paths
         """
         filtered_paths = []
-        min_area = config["min_contour_area"]
+        min_area = config.get("min_contour_area", 20)  # Use smaller default for line drawings
         
         for path in paths:
             if len(path) < 3:
                 continue
             
-            # Calculate approximate area using shoelace formula
-            area = self._calculate_path_area(path)
-            
-            if area >= min_area:
-                filtered_paths.append(path)
+            # For line drawing mode, also consider path length
+            if config.get("line_drawing_mode", True):
+                # Calculate path length for line drawings
+                path_length = self._calculate_path_length(path)
+                area = self._calculate_path_area(path)
+                
+                # Accept paths with either sufficient area OR sufficient length
+                if area >= min_area or path_length >= min_area * 2:
+                    filtered_paths.append(path)
+            else:
+                # Standard area-based filtering for filled shapes
+                area = self._calculate_path_area(path)
+                if area >= min_area:
+                    filtered_paths.append(path)
         
         return filtered_paths
     
@@ -205,6 +216,26 @@ class ContourEngine(TracingEngine):
             area -= path[j][0] * path[i][1]
         
         return abs(area) / 2.0
+    
+    def _calculate_path_length(self, path: List[Tuple[float, float]]) -> float:
+        """Calculate total length of path.
+        
+        Args:
+            path: List of (x, y) coordinates
+            
+        Returns:
+            Path length in pixels
+        """
+        if len(path) < 2:
+            return 0.0
+        
+        total_length = 0.0
+        for i in range(1, len(path)):
+            dx = path[i][0] - path[i-1][0]
+            dy = path[i][1] - path[i-1][1]
+            total_length += np.sqrt(dx*dx + dy*dy)
+        
+        return total_length
     
     def _simplify_path(self, path: List[Tuple[float, float]], epsilon: float) -> List[Tuple[float, float]]:
         """Simplify path using Douglas-Peucker algorithm.

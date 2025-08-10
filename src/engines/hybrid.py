@@ -5,6 +5,7 @@ import numpy as np
 
 from .base import TracingEngine
 from .centerline import CenterlineEngine
+from .simple_centerline import SimpleCenterlineEngine
 from .contour import ContourEngine
 try:
     from .potrace import PotraceEngine
@@ -28,7 +29,8 @@ class HybridEngine(TracingEngine):
         """Initialize available tracing engines."""
         self.available_engines = {}
         
-        # Always available engines
+        # Always available engines (ordered by preference for line drawings)
+        self.available_engines['simple_centerline'] = SimpleCenterlineEngine  # Best for complex line drawings
         self.available_engines['centerline'] = CenterlineEngine
         self.available_engines['contour'] = ContourEngine
         
@@ -46,6 +48,7 @@ class HybridEngine(TracingEngine):
             "enable_fallback": True,  # Fall back to centerline if all else fails
             "cache_analysis": True,  # Cache image analysis results
             # Sub-engine configurations
+            "simple_centerline_config": {},  # Best for complex line drawings
             "centerline_config": {},
             "contour_config": {"contour_mode": "list"},  # Use list mode to capture nested shapes
             "potrace_config": {},
@@ -91,14 +94,14 @@ class HybridEngine(TracingEngine):
         
         # Ensure we have at least one engine
         if not engines_to_try:
-            engines_to_try = ["centerline"]
+            engines_to_try = ["simple_centerline"]  # Default to simple centerline for complex drawings
         
         # Filter by available engines
         available_engines = [name.lower().replace("engine", "") for name in engines_to_try 
                            if name.lower().replace("engine", "") in self.available_engines]
         
         if not available_engines:
-            available_engines = ["centerline"]
+            available_engines = ["simple_centerline"]
         
         best_result = None
         best_score = -1
@@ -126,12 +129,12 @@ class HybridEngine(TracingEngine):
                 print(f"Warning: Engine {engine_name} failed: {e}")
                 continue
         
-        # Fallback to centerline if nothing worked
+        # Fallback to simple_centerline if nothing worked
         if best_result is None and config["enable_fallback"]:
             try:
-                engine = self._create_engine("centerline", config)
+                engine = self._create_engine("simple_centerline", config)
                 best_result = engine.trace(image)
-                best_engine_name = "centerline"
+                best_engine_name = "simple_centerline"
             except Exception as e:
                 print(f"Error: Even fallback engine failed: {e}")
                 return []
@@ -172,10 +175,16 @@ class HybridEngine(TracingEngine):
         
         # Re-trace with the best engine to get final result
         try:
-            best_engine = self._create_engine(best_engine_name.lower().replace("engine", ""), config)
+            # Convert engine class name to engine key (handle underscores)
+            engine_key = best_engine_name.lower().replace("engine", "")
+            # Fix specific mappings where underscores are needed
+            if engine_key == "simplecenterline":
+                engine_key = "simple_centerline"
+            
+            best_engine = self._create_engine(engine_key, config)
             return best_engine.trace(image)
         except Exception as e:
-            print(f"Error re-tracing with best engine {best_engine_name}: {e}")
+            print(f"Error re-tracing with best engine {best_engine_name}: Engine {engine_key} not available")
             return []
     
     def _create_engine(self, engine_name: str, config: Dict[str, Any]) -> TracingEngine:
@@ -292,7 +301,7 @@ class HybridEngine(TracingEngine):
                                if name.lower().replace("engine", "") in self.available_engines]
         
         if not available_recommended:
-            available_recommended = ["CenterlineEngine"]
+            available_recommended = ["SimpleCenterlineEngine"]
         
         best_engine = available_recommended[0]
         

@@ -1,4 +1,4 @@
-"""Enhanced centerline tracing engine with multi-threshold optimization."""
+"""Enhanced centerline tracing engine with multi-threshold optimization, junction awareness, and Bezier smoothing."""
 
 from typing import List, Dict, Any, Tuple, Optional
 import numpy as np
@@ -16,6 +16,25 @@ except ImportError:
     SKNW_AVAILABLE = False
 
 from .base import TracingEngine
+
+# Import new enhancement utilities
+try:
+    from utils.junction_analysis import JunctionAnalyzer
+    JUNCTION_ANALYSIS_AVAILABLE = True
+except ImportError:
+    JUNCTION_ANALYSIS_AVAILABLE = False
+
+try:
+    from utils.bezier_fitting import BezierFitter
+    BEZIER_FITTING_AVAILABLE = True
+except ImportError:
+    BEZIER_FITTING_AVAILABLE = False
+
+try:
+    from utils.stroke_analysis import StrokeAnalyzer
+    ENHANCED_STROKE_ANALYSIS_AVAILABLE = True
+except ImportError:
+    ENHANCED_STROKE_ANALYSIS_AVAILABLE = False
 
 
 class PathQualityMetrics:
@@ -198,19 +217,39 @@ class PathQualityMetrics:
 
 
 class EnhancedCenterlineEngine(TracingEngine):
-    """Enhanced centerline tracing with multi-threshold optimization."""
+    """Enhanced centerline tracing with multi-threshold optimization, junction awareness, and Bezier smoothing."""
+    
+    def __init__(self, **config):
+        """Initialize enhanced centerline engine with optional advanced features."""
+        super().__init__(**config)
+        
+        # Initialize advanced feature analyzers if available
+        self.junction_analyzer = None
+        self.bezier_fitter = None
+        self.enhanced_stroke_analyzer = None
+        
+        if JUNCTION_ANALYSIS_AVAILABLE:
+            self.junction_analyzer = JunctionAnalyzer()
+            
+        if BEZIER_FITTING_AVAILABLE:
+            max_error = config.get("bezier_max_error", 2.0)
+            min_segment = config.get("bezier_min_segment_length", 10.0)
+            self.bezier_fitter = BezierFitter(max_error=max_error, min_segment_length=min_segment)
+            
+        if ENHANCED_STROKE_ANALYSIS_AVAILABLE:
+            self.enhanced_stroke_analyzer = StrokeAnalyzer()
     
     def get_default_config(self) -> Dict[str, Any]:
         """Get default configuration parameters."""
         return {
-            # Multi-threshold optimization
+            # Multi-threshold optimization (reduced complexity for line drawings)
             "use_multi_threshold": True,
-            "threshold_range": (50, 200),
-            "threshold_steps": 8,
+            "threshold_range": (80, 180),  # More conservative range
+            "threshold_steps": 5,  # Fewer steps to reduce over-optimization
             
-            # Preprocessing
-            "enhance_contrast": True,
-            "equalize_illumination": True,
+            # Preprocessing (simplified for line drawings)
+            "enhance_contrast": False,  # Disable aggressive contrast enhancement
+            "equalize_illumination": False,  # Disable illumination equalization that can merge lines
             "apply_median_filter": True,
             "median_kernel_size": 3,
             
@@ -218,21 +257,39 @@ class EnhancedCenterlineEngine(TracingEngine):
             "smoothing_sigma": 0.8,
             "skeleton_method": "skeletonize",
             
-            # Path processing
+            # Path processing (conservative for line drawings)
             "min_path_length": 10,
             "douglas_peucker_epsilon": 1.0,
-            "connect_endpoints": True,
-            "endpoint_distance": 5.0,
+            "connect_endpoints": False,  # Disabled by default to prevent spurious connections
+            "endpoint_distance": 2.0,  # Reduced distance for precision
             
             # Quality optimization
             "quality_weight_length": 0.4,
             "quality_weight_segments": 0.3,
             "quality_weight_connectivity": 0.2,
-            "quality_weight_smoothness": 0.1
+            "quality_weight_smoothness": 0.1,
+            
+            # Line drawing mode
+            "line_drawing_mode": True,  # Optimize for line drawings vs filled shapes
+            "disable_auto_inversion": False,  # Allow manual control of inversion detection
+            
+            # Advanced features (new)
+            "enable_junction_analysis": True,  # Use junction-aware path tracing
+            "junction_min_path_length": 5,
+            
+            "enable_bezier_smoothing": False,  # Disabled by default for compatibility
+            "bezier_max_error": 2.0,
+            "bezier_min_segment_length": 10.0,
+            "bezier_adaptive": True,
+            
+            "enable_enhanced_stroke_analysis": True,  # Use improved stroke analysis
+            "stroke_clustering_method": "kmeans",
+            "stroke_use_interpolation": True,
+            "stroke_filter_outliers": True,
         }
     
     def trace(self, image: np.ndarray) -> List[List[Tuple[float, float]]]:
-        """Trace image using enhanced centerline extraction with multi-threshold optimization."""
+        """Trace image using enhanced centerline extraction with multi-threshold optimization and advanced features."""
         import time
         start_time = time.time()
         
@@ -244,18 +301,72 @@ class EnhancedCenterlineEngine(TracingEngine):
         print("📋 Applying enhanced preprocessing...")
         preprocessed_image = self._enhanced_preprocessing(image, config)
         
+        # Store original for stroke analysis
+        original_for_analysis = image.copy()
+        
         if config["use_multi_threshold"]:
             paths = self._multi_threshold_trace(preprocessed_image, config)
         else:
             paths = self._single_threshold_trace(preprocessed_image, config)
+        
+        if not paths:
+            print("❌ No paths extracted from tracing")
+            return []
+        
+        print(f"📊 Initial extraction: {len(paths)} paths")
+        
+        # Apply advanced features if enabled and available
+        paths = self._apply_advanced_features(paths, original_for_analysis, config)
         
         total_time = time.time() - start_time
         print(f"🎉 Enhanced centerline tracing complete: {len(paths)} paths in {total_time:.1f}s")
         
         return paths
     
+    def _apply_advanced_features(self, paths: List[List[Tuple[float, float]]], 
+                               original_image: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
+        """Apply advanced features like junction analysis, stroke analysis, and Bezier smoothing."""
+        if not paths:
+            return paths
+        
+        # Enhanced stroke analysis
+        if config.get("enable_enhanced_stroke_analysis", True) and self.enhanced_stroke_analyzer:
+            print("📏 Applying enhanced stroke weight analysis...")
+            try:
+                clustering_method = config.get("stroke_clustering_method", "kmeans")
+                stroke_analysis = self.enhanced_stroke_analyzer.analyze_stroke_weights(
+                    original_image, paths, clustering_method=clustering_method)
+                
+                stats = stroke_analysis["statistics"]
+                print(f"   Enhanced stroke analysis: {stats['num_groups']} groups, "
+                      f"range {stats['thickness_stats']['min']:.1f}-{stats['thickness_stats']['max']:.1f}px")
+                
+                # Store results for later use (e.g., SVG export)
+                self._stroke_analysis_results = stroke_analysis
+            except Exception as e:
+                print(f"   ⚠️ Enhanced stroke analysis failed: {str(e)}")
+        
+        # Bezier smoothing
+        if config.get("enable_bezier_smoothing", False) and self.bezier_fitter:
+            print("🌊 Applying Bezier curve smoothing...")
+            try:
+                original_points = sum(len(path) for path in paths)
+                smoothed_paths = self.bezier_fitter.smooth_all_paths(paths)
+                smoothed_points = sum(len(path) for path in smoothed_paths)
+                
+                print(f"   Bezier smoothing: {original_points:,} → {smoothed_points:,} points")
+                paths = smoothed_paths
+            except Exception as e:
+                print(f"   ⚠️ Bezier smoothing failed: {str(e)}")
+        
+        return paths
+    
+    def get_stroke_analysis_results(self) -> Optional[Dict[str, Any]]:
+        """Get enhanced stroke analysis results from the last trace operation."""
+        return getattr(self, '_stroke_analysis_results', None)
+    
     def _enhanced_preprocessing(self, image: np.ndarray, config: Dict[str, Any]) -> np.ndarray:
-        """Apply enhanced preprocessing similar to Inkscape method."""
+        """Apply enhanced preprocessing with line drawing mode support."""
         # Convert to grayscale first (without thresholding)
         if len(image.shape) == 3:
             # Convert RGB to grayscale using standard weights
@@ -264,6 +375,42 @@ class EnhancedCenterlineEngine(TracingEngine):
             processed = image.astype(np.uint8)
         
         print(f"📋 Grayscale conversion: range {processed.min()}-{processed.max()}, mean {processed.mean():.1f}")
+        
+        # Line drawing mode uses simplified preprocessing
+        if config.get("line_drawing_mode", True):
+            return self._simple_preprocessing_for_lines(processed, config)
+        else:
+            return self._full_preprocessing(processed, config)
+    
+    def _simple_preprocessing_for_lines(self, processed: np.ndarray, config: Dict[str, Any]) -> np.ndarray:
+        """Simplified preprocessing optimized for line drawings."""
+        print("🎨 Using line drawing mode - simplified preprocessing")
+        
+        # Only apply inversion detection if not disabled
+        if not config.get("disable_auto_inversion", False):
+            mean_val = processed.mean()
+            dark_pixels = np.sum(processed < 50)
+            dark_ratio = dark_pixels / processed.size
+            
+            # More conservative inversion detection for line drawings
+            if mean_val < 80 and dark_ratio > 0.85:
+                print(f"🔄 Detected light-on-dark line drawing (mean={mean_val:.1f}, {dark_ratio:.1%} dark pixels)")
+                processed = 255 - processed
+                print(f"   After inversion: range {processed.min()}-{processed.max()}, mean {processed.mean():.1f}")
+        
+        # Apply only noise reduction for line drawings
+        if config.get("apply_median_filter", True):
+            kernel_size = config.get("median_kernel_size", 3)
+            processed = median(processed, np.ones((kernel_size, kernel_size)))
+            processed = (processed * 255).astype(np.uint8)
+            print(f"🔧 Applied median filter: range {processed.min()}-{processed.max()}")
+        
+        print(f"✅ Simple preprocessing complete: range {processed.min()}-{processed.max()}")
+        return processed
+    
+    def _full_preprocessing(self, processed: np.ndarray, config: Dict[str, Any]) -> np.ndarray:
+        """Full preprocessing for complex images (non-line drawings)."""
+        print("🖼️ Using full preprocessing mode")
         
         # Detect light-on-dark images by analyzing the raw grayscale values
         mean_val = processed.mean()
@@ -301,7 +448,7 @@ class EnhancedCenterlineEngine(TracingEngine):
             processed = (processed * 255).astype(np.uint8)
             print(f"🔧 Applied median filter: range {processed.min()}-{processed.max()}")
         
-        print(f"✅ Enhanced preprocessing complete: range {processed.min()}-{processed.max()}")
+        print(f"✅ Full preprocessing complete: range {processed.min()}-{processed.max()}")
         return processed
     
     def _multi_threshold_trace(self, image: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
@@ -529,22 +676,52 @@ class EnhancedCenterlineEngine(TracingEngine):
             paths = [self._simplify_path(path, config["douglas_peucker_epsilon"]) 
                     for path in paths]
         
-        # Connect nearby endpoints if requested
+        # Connect nearby endpoints if requested (using conservative method)
         if config["connect_endpoints"]:
-            paths = self._connect_endpoints(paths, config["endpoint_distance"])
+            paths = self._connect_endpoints_conservative(paths, config["endpoint_distance"])
         
         return paths
     
     def _extract_paths_from_skeleton(self, skeleton: np.ndarray, config: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
-        """Extract continuous paths from skeletonized image using graph-based approach.
+        """Extract continuous paths from skeletonized image using best available method.
         
-        Uses sknw library for efficient skeleton network analysis when available,
-        with fallback to improved component tracing for compatibility.
+        Priority order:
+        1. Junction-aware analysis (if enabled and available)
+        2. sknw graph-based extraction 
+        3. Improved component tracing (fallback)
         """
         import time
         start_time = time.time()
         
         print("🔍 Extracting paths from skeleton...")
+        
+        # Use junction-aware analysis if enabled and available
+        if (config.get("enable_junction_analysis", True) and 
+            JUNCTION_ANALYSIS_AVAILABLE and self.junction_analyzer):
+            try:
+                print("🔗 Using junction-aware path extraction...")
+                junction_start = time.time()
+                
+                # Analyze skeleton structure
+                analysis = self.junction_analyzer.analyze_skeleton_junctions(skeleton)
+                stats = self.junction_analyzer.get_junction_statistics(analysis)
+                
+                print(f"   Junction analysis: {stats['num_junctions']} junctions, "
+                      f"{stats['num_endpoints']} endpoints")
+                
+                # Extract junction-aware paths
+                min_length = config.get("junction_min_path_length", 5)
+                paths = self.junction_analyzer.extract_junction_aware_paths(skeleton, min_length)
+                
+                junction_time = time.time() - junction_start
+                total_time = time.time() - start_time
+                print(f"✅ Junction-aware extraction complete: {len(paths)} paths in {total_time:.3f}s")
+                
+                return paths
+                
+            except Exception as e:
+                print(f"⚠️ Junction-aware extraction failed: {str(e)}")
+                print("   Falling back to graph-based extraction...")
         
         # Use graph-based approach if sknw is available
         if SKNW_AVAILABLE:
@@ -875,3 +1052,130 @@ class EnhancedCenterlineEngine(TracingEngine):
         
         # Filter out empty paths
         return [path for path in merged_paths if path]
+    
+    def _connect_endpoints_conservative(self, paths: List[List[Tuple[float, float]]], max_distance: float) -> List[List[Tuple[float, float]]]:
+        """Connect nearby endpoints with conservative validation to prevent spurious connections."""
+        if len(paths) < 2:
+            return paths
+        
+        # Find all endpoints with their path directions
+        endpoints = []
+        for i, path in enumerate(paths):
+            if len(path) >= 2:
+                # Calculate direction vectors for start and end of path
+                start_dir = self._get_path_direction(path, from_start=True)
+                end_dir = self._get_path_direction(path, from_start=False)
+                
+                endpoints.append((i, 0, path[0], start_dir))   # Start of path with direction
+                endpoints.append((i, -1, path[-1], end_dir))   # End of path with direction
+        
+        # Find valid connections with angle validation
+        connections = []
+        used_endpoints = set()
+        
+        for i, (path_i, pos_i, point_i, dir_i) in enumerate(endpoints):
+            if i in used_endpoints:
+                continue
+                
+            for j, (path_j, pos_j, point_j, dir_j) in enumerate(endpoints[i+1:], i+1):
+                if j in used_endpoints or path_i == path_j:
+                    continue
+                
+                # Calculate distance
+                distance = np.sqrt((point_i[0] - point_j[0])**2 + (point_i[1] - point_j[1])**2)
+                
+                if distance <= max_distance:
+                    # Validate connection angle - directions should be roughly aligned or opposite
+                    angle_valid = self._validate_connection_angle(dir_i, dir_j, pos_i, pos_j)
+                    
+                    if angle_valid:
+                        connections.append((i, j, path_i, pos_i, path_j, pos_j))
+                        used_endpoints.add(i)
+                        used_endpoints.add(j)
+                        break
+        
+        # Apply connections by merging paths (same logic as original)
+        merged_paths = list(paths)
+        path_mapping = {i: i for i in range(len(paths))}
+        
+        for _, _, path_i, pos_i, path_j, pos_j in connections:
+            # Get current path indices after previous merges
+            actual_i = path_mapping.get(path_i, path_i)
+            actual_j = path_mapping.get(path_j, path_j)
+            
+            if actual_i >= len(merged_paths) or actual_j >= len(merged_paths):
+                continue
+                
+            path_a = merged_paths[actual_i]
+            path_b = merged_paths[actual_j]
+            
+            if not path_a or not path_b:
+                continue
+            
+            # Merge paths based on endpoint positions
+            if pos_i == 0 and pos_j == 0:
+                # Connect start to start - reverse one path
+                merged = list(reversed(path_a)) + path_b
+            elif pos_i == 0 and pos_j == -1:
+                # Connect start to end
+                merged = path_b + path_a
+            elif pos_i == -1 and pos_j == 0:
+                # Connect end to start
+                merged = path_a + path_b
+            else:  # pos_i == -1 and pos_j == -1
+                # Connect end to end - reverse one path
+                merged = path_a + list(reversed(path_b))
+            
+            # Replace first path with merged result, mark second as empty
+            merged_paths[actual_i] = merged
+            merged_paths[actual_j] = []
+            
+            # Update mapping for any future references to path_j
+            for k in path_mapping:
+                if path_mapping[k] == actual_j:
+                    path_mapping[k] = actual_i
+        
+        # Filter out empty paths
+        return [path for path in merged_paths if path]
+    
+    def _get_path_direction(self, path: List[Tuple[float, float]], from_start: bool = True) -> Tuple[float, float]:
+        """Get normalized direction vector from start or end of path."""
+        if len(path) < 2:
+            return (0.0, 0.0)
+        
+        if from_start:
+            # Direction from first to second point
+            p1, p2 = path[0], path[1] if len(path) > 1 else path[0]
+        else:
+            # Direction from second-to-last to last point
+            p1, p2 = path[-2] if len(path) > 1 else path[-1], path[-1]
+        
+        # Calculate direction vector
+        dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+        
+        # Normalize
+        length = np.sqrt(dx*dx + dy*dy)
+        if length > 0:
+            return (dx/length, dy/length)
+        else:
+            return (0.0, 0.0)
+    
+    def _validate_connection_angle(self, dir1: Tuple[float, float], dir2: Tuple[float, float], 
+                                 pos1: int, pos2: int) -> bool:
+        """Validate that two endpoints can be connected based on their directions."""
+        # For connecting endpoints, the directions should be roughly aligned
+        # pos1/pos2: 0 = start of path, -1 = end of path
+        
+        # Calculate dot product to measure alignment
+        dot_product = dir1[0] * dir2[0] + dir1[1] * dir2[1]
+        
+        # Connection rules based on endpoint positions:
+        if pos1 == 0 and pos2 == 0:
+            # Start to start - directions should be opposite (dot product < 0)
+            return dot_product < -0.5  # cos(120°) ≈ -0.5, allows some angle variation
+        elif pos1 == -1 and pos2 == -1:
+            # End to end - directions should be opposite
+            return dot_product < -0.5
+        else:
+            # Start to end or end to start - directions should be aligned (dot product > 0)
+            return dot_product > 0.5  # cos(60°) ≈ 0.5, allows some angle variation

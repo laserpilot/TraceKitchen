@@ -84,14 +84,14 @@ class StrokeAnalyzer:
     def _measure_path_thickness(self, 
                                path: List[Tuple[float, float]], 
                                distance_map: np.ndarray) -> float:
-        """Measure the thickness along a path using distance transform.
+        """Measure the thickness along a path using enhanced distance transform analysis.
         
         Args:
             path: List of (x, y) coordinates
             distance_map: Distance transform of the original image
             
         Returns:
-            Average thickness along the path (in pixels)
+            Robust thickness measurement along the path (in pixels)
         """
         if not path:
             return 0.0
@@ -99,17 +99,73 @@ class StrokeAnalyzer:
         thicknesses = []
         height, width = distance_map.shape
         
-        for x, y in path:
+        # Sample points along the path, skipping endpoints which may be unreliable
+        start_idx = max(1, len(path) // 10)  # Skip first 10%
+        end_idx = min(len(path) - 1, len(path) - len(path) // 10)  # Skip last 10%
+        sample_points = path[start_idx:end_idx] if len(path) > 4 else path
+        
+        for x, y in sample_points:
             # Convert to integer coordinates and clamp to image bounds
             px = int(np.clip(round(x), 0, width - 1))
             py = int(np.clip(round(y), 0, height - 1))
             
-            # Distance transform gives radius, so diameter is 2x
-            thickness = distance_map[py, px] * 2.0
+            # Use bilinear interpolation for more accurate thickness measurement
+            thickness = self._interpolate_thickness(x, y, distance_map) * 2.0
             if thickness > 0:  # Only include valid measurements
                 thicknesses.append(thickness)
         
-        return np.mean(thicknesses) if thicknesses else 0.0
+        if not thicknesses:
+            return 0.0
+        
+        # Use median instead of mean for robustness against outliers
+        thicknesses = np.array(thicknesses)
+        
+        # Filter outliers using IQR method
+        q1, q3 = np.percentile(thicknesses, [25, 75])
+        iqr = q3 - q1
+        lower_bound = q1 - 1.5 * iqr
+        upper_bound = q3 + 1.5 * iqr
+        filtered_thicknesses = thicknesses[(thicknesses >= lower_bound) & (thicknesses <= upper_bound)]
+        
+        # Use filtered median, fallback to original if too few samples
+        if len(filtered_thicknesses) >= len(thicknesses) * 0.5:
+            return float(np.median(filtered_thicknesses))
+        else:
+            return float(np.median(thicknesses))
+    
+    def _interpolate_thickness(self, x: float, y: float, distance_map: np.ndarray) -> float:
+        """Interpolate thickness value at sub-pixel coordinates.
+        
+        Args:
+            x, y: Sub-pixel coordinates
+            distance_map: Distance transform array
+            
+        Returns:
+            Interpolated thickness value
+        """
+        height, width = distance_map.shape
+        
+        # Clamp coordinates to valid range
+        x = np.clip(x, 0, width - 1)
+        y = np.clip(y, 0, height - 1)
+        
+        # Get integer parts and fractional parts
+        x0, y0 = int(x), int(y)
+        x1, y1 = min(x0 + 1, width - 1), min(y0 + 1, height - 1)
+        dx, dy = x - x0, y - y0
+        
+        # Bilinear interpolation
+        v00 = distance_map[y0, x0]
+        v01 = distance_map[y1, x0] 
+        v10 = distance_map[y0, x1]
+        v11 = distance_map[y1, x1]
+        
+        # Interpolate in x direction
+        v0 = v00 * (1 - dx) + v10 * dx
+        v1 = v01 * (1 - dx) + v11 * dx
+        
+        # Interpolate in y direction
+        return v0 * (1 - dy) + v1 * dy
     
     def _group_by_pen_sizes(self, 
                            paths: List[List[Tuple[float, float]]], 

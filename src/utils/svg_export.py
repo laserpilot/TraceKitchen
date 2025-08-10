@@ -126,8 +126,11 @@ class SVGExporter:
             stroke_widths = {}
         
         try:
-            dwg.add(dwg.title("OptiTrace - Multi-Pen Paths"))
-            dwg.add(dwg.desc("Grouped paths for multi-pen plotting"))
+            dwg.add(dwg.title("OptiTrace - Multi-Pen Plotter Paths"))
+            
+            # Create detailed description with plotter instructions
+            desc_text = self._generate_plotter_description(grouped_paths, stroke_analysis)
+            dwg.add(dwg.desc(desc_text))
         except AttributeError:
             pass
         
@@ -137,13 +140,19 @@ class SVGExporter:
             color = colors.get(group_name, default_colors[i % len(default_colors)]) if colors else default_colors[i % len(default_colors)]
             stroke_width = stroke_widths.get(group_name, default_widths[i % len(default_widths)]) if stroke_widths else default_widths[i % len(default_widths)]
             
-            # Create group
+            # Create group with enhanced plotter metadata
             group = dwg.g(id=f"group_{group_name}")
             group.attribs["fill"] = "none"
             group.attribs["stroke"] = color
             group.attribs["stroke-width"] = f"{stroke_width}mm"
             group.attribs["stroke-linecap"] = "round"
             group.attribs["stroke-linejoin"] = "round"
+            
+            # Add plotter-specific metadata
+            group.attribs["data-pen-size"] = f"{stroke_width}mm"
+            group.attribs["data-layer-name"] = group_name
+            group.attribs["data-path-count"] = str(len(paths))
+            group.attribs["data-plotter-layer"] = f"pen_{i+1}"
             
             # Add paths to group
             for j, path in enumerate(paths):
@@ -161,6 +170,39 @@ class SVGExporter:
             dwg.add(group)
         
         dwg.save()
+    
+    def _generate_plotter_description(self, grouped_paths: Dict[str, List[List[Tuple[float, float]]]], 
+                                    stroke_analysis: Optional[Dict[str, Any]] = None) -> str:
+        """Generate detailed description with plotter instructions."""
+        desc_parts = ["Paths grouped by stroke weight for multi-pen plotting"]
+        
+        total_paths = sum(len(group_paths) for group_paths in grouped_paths.values())
+        desc_parts.append(f"Total paths: {total_paths}")
+        desc_parts.append(f"Layers: {len(grouped_paths)}")
+        
+        # Add layer details
+        desc_parts.append("\\nLayer assignments:")
+        for i, (group_name, group_paths) in enumerate(grouped_paths.items()):
+            path_count = len(group_paths)
+            total_points = sum(len(path) for path in group_paths)
+            desc_parts.append(f"- Pen {i+1} ({group_name}): {path_count} paths, {total_points} points")
+        
+        # Add stroke analysis details if available
+        if stroke_analysis:
+            stats = stroke_analysis.get("statistics", {})
+            thickness_stats = stats.get("thickness_stats", {})
+            if thickness_stats:
+                min_thick = thickness_stats.get("min", 0)
+                max_thick = thickness_stats.get("max", 0)
+                desc_parts.append(f"\\nStroke analysis: {min_thick:.1f}-{max_thick:.1f}px thickness range")
+        
+        # Add plotter instructions
+        desc_parts.append("\\nPlotter instructions:")
+        desc_parts.append("- Each layer corresponds to a different pen")
+        desc_parts.append("- Process layers in order for optimal pen changes")
+        desc_parts.append("- Stroke widths indicate recommended pen sizes")
+        
+        return "\\n".join(desc_parts)
     
     def _path_to_svg_string(self, path: List[Tuple[float, float]]) -> str:
         """Convert coordinate path to SVG path string.
