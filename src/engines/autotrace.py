@@ -103,7 +103,9 @@ class AutotraceEngine(TracingEngine):
         if not self.autotrace_available:
             raise RuntimeError("Autotrace not available. Please install autotrace binary.")
         
-        config = self.get_config()
+        # Get configuration by merging defaults with user config
+        config = self.get_default_config()
+        config.update(self.config)
         
         try:
             # Prepare input image
