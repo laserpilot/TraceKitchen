@@ -20,13 +20,19 @@ try:
 except ImportError:
     POTRACE_AVAILABLE = False
 
+try:
+    from engines.autotrace import AutotraceEngine
+    AUTOTRACE_AVAILABLE = True
+except ImportError:
+    AUTOTRACE_AVAILABLE = False
+
 
 @click.command()
 @click.argument('input_path', type=click.Path(exists=True, path_type=Path))
 @click.option('--output', '-o', type=click.Path(path_type=Path), 
               help='Output SVG file path (default: input_name.svg)')
 @click.option('--engine', '-e', default='hybrid', 
-              type=click.Choice(['centerline', 'simple_centerline', 'weighted', 'contour', 'potrace', 'hybrid']),
+              type=click.Choice(['centerline', 'simple_centerline', 'weighted', 'contour', 'potrace', 'autotrace', 'hybrid']),
               help='Tracing engine to use')
 @click.option('--threshold', '-t', default=127, type=int,
               help='Binary threshold (0-255)')
@@ -141,6 +147,11 @@ def trace(input_path, output, engine, threshold, invert, smoothing,
                 click.echo("Error: Potrace engine not available. Install pypotrace or system potrace binary.", err=True)
                 sys.exit(1)
             tracing_engine = PotraceEngine()
+        elif engine == 'autotrace':
+            if not AUTOTRACE_AVAILABLE:
+                click.echo("Error: Autotrace engine not available. Install autotrace binary.", err=True)
+                sys.exit(1)
+            tracing_engine = AutotraceEngine()
         elif engine == 'hybrid':
             tracing_engine = HybridEngine(
                 centerline_config={
@@ -293,6 +304,10 @@ def engines():
     if POTRACE_AVAILABLE:
         engine_classes.append(PotraceEngine)
     
+    # Add Autotrace if available
+    if AUTOTRACE_AVAILABLE:
+        engine_classes.append(AutotraceEngine)
+    
     for engine_class in engine_classes:
         try:
             engine = engine_class()
@@ -318,8 +333,16 @@ def engines():
             click.echo(f"• {engine_class.__name__} (Error: {e})")
             click.echo()
     
+    notes = []
     if not POTRACE_AVAILABLE:
-        click.echo("Note: Potrace engine not available. Install pypotrace for additional tracing options.")
+        notes.append("Potrace engine not available. Install pypotrace for additional tracing options.")
+    if not AUTOTRACE_AVAILABLE:
+        notes.append("Autotrace engine not available. Install autotrace binary for professional vectorization.")
+    
+    if notes:
+        click.echo("Notes:")
+        for note in notes:
+            click.echo(f"  - {note}")
 
 
 @cli.command()

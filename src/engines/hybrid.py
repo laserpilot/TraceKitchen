@@ -13,6 +13,12 @@ try:
 except ImportError:
     POTRACE_AVAILABLE = False
 
+try:
+    from .autotrace import AutotraceEngine
+    AUTOTRACE_AVAILABLE = True
+except ImportError:
+    AUTOTRACE_AVAILABLE = False
+
 from utils.engine_comparison import EngineComparator
 
 
@@ -34,9 +40,12 @@ class HybridEngine(TracingEngine):
         self.available_engines['centerline'] = CenterlineEngine
         self.available_engines['contour'] = ContourEngine
         
-        # Optional engine
+        # Optional engines
         if POTRACE_AVAILABLE:
             self.available_engines['potrace'] = PotraceEngine
+        
+        if AUTOTRACE_AVAILABLE:
+            self.available_engines['autotrace'] = AutotraceEngine
         
     def get_default_config(self) -> Dict[str, Any]:
         """Get default configuration parameters."""
@@ -52,6 +61,7 @@ class HybridEngine(TracingEngine):
             "centerline_config": {},
             "contour_config": {"contour_mode": "list"},  # Use list mode to capture nested shapes
             "potrace_config": {},
+            "autotrace_config": {"centerline": True, "error_threshold": 2.0},
         }
     
     def trace(self, image: np.ndarray) -> List[List[Tuple[float, float]]]:

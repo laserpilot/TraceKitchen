@@ -38,6 +38,12 @@ try:
 except ImportError:
     POTRACE_AVAILABLE = False
 
+try:
+    from engines.autotrace import AutotraceEngine
+    AUTOTRACE_AVAILABLE = True
+except ImportError:
+    AUTOTRACE_AVAILABLE = False
+
 
 def main():
     """Main Streamlit application."""
@@ -100,6 +106,8 @@ def interactive_tracing_page():
         engine_options = ["Hybrid (Auto)", "Enhanced Centerline", "Centerline", "Contour"]
         if POTRACE_AVAILABLE:
             engine_options.append("Potrace")
+        if AUTOTRACE_AVAILABLE:
+            engine_options.append("Autotrace")
         
         selected_engine = st.sidebar.selectbox("Tracing Engine:", engine_options, key="main_engine_selector")
 
@@ -418,6 +426,28 @@ def get_advanced_parameters(selected_engine):
             "Corner Threshold:", 0.0, 2.0, 1.0, 0.1,
             help="Corner threshold parameter", key="adv_potrace_alpha"
         )
+    
+    elif selected_engine == "Autotrace":
+        params['centerline'] = st.sidebar.checkbox(
+            "Centerline Mode", value=True,
+            help="Use centerline tracing instead of outline", key="adv_autotrace_centerline"
+        )
+        params['error_threshold'] = st.sidebar.slider(
+            "Error Threshold:", 0.1, 10.0, 2.0, 0.1,
+            help="Curve fitting error threshold", key="adv_autotrace_error"
+        )
+        params['corner_threshold'] = st.sidebar.slider(
+            "Corner Threshold:", 0.0, 180.0, 100.0, 5.0,
+            help="Corner detection angle threshold", key="adv_autotrace_corner"
+        )
+        params['despeckle_level'] = st.sidebar.slider(
+            "Despeckle Level:", 0, 20, 0,
+            help="Noise removal intensity", key="adv_autotrace_despeckle"
+        )
+        params['filter_iterations'] = st.sidebar.slider(
+            "Filter Iterations:", 0, 10, 4,
+            help="Number of smoothing iterations", key="adv_autotrace_filter"
+        )
         
     return params
 
@@ -547,6 +577,14 @@ def create_engine(engine_name, params):
             turnpolicy=params.get('turnpolicy', 'minority'),
             turdsize=params.get('turdsize', 2),
             alphamax=params.get('alphamax', 1.0)
+        )
+    elif engine_name == "Autotrace" and AUTOTRACE_AVAILABLE:
+        return AutotraceEngine(
+            centerline=params.get('centerline', True),
+            error_threshold=params.get('error_threshold', 2.0),
+            corner_threshold=params.get('corner_threshold', 100.0),
+            despeckle_level=params.get('despeckle_level', 0),
+            filter_iterations=params.get('filter_iterations', 4)
         )
     else:
         return CenterlineEngine()
@@ -951,6 +989,7 @@ def display_multi_engine_results(engine_results):
         st.subheader("📦 Combined Export")
         
         if st.button("🎨 Generate Combined SVG", type="primary"):
+            stroke_width = 0.08  # Default stroke width for combined SVG
             combined_svg = generate_combined_svg(successful_results, stroke_width)
             if combined_svg:
                 st.download_button(
@@ -2124,6 +2163,12 @@ def help_page():
     - Excellent for **smooth curves** and **filled areas**
     - Produces highly optimized vector paths
     - Best for artistic illustrations
+    
+    #### Autotrace
+    - Professional **centerline and outline** tracing
+    - Advanced **noise removal** and despeckling
+    - Highly **configurable** with many parameters
+    - Best for technical drawings and professional vectorization
     
     ### Parameter Tuning Tips
     
