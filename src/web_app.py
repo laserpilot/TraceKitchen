@@ -17,7 +17,7 @@ import logging
 import traceback
 
 # Import OptiTrace modules
-from preprocessing.image_prep import ImagePreprocessor
+from preprocessing.image_prep import ImagePreprocessor, AdvancedImagePreprocessor
 from engines.centerline import CenterlineEngine
 from engines.enhanced_centerline import EnhancedCenterlineEngine
 from engines.contour import ContourEngine
@@ -28,6 +28,9 @@ from utils.engine_comparison import EngineComparator
 from utils.visualization import PathVisualizer, QualityAnalyzer
 from utils.quality_analyzer import AdvancedQualityAnalyzer
 from utils.batch_processor import BatchProcessor, BatchConfigManager
+from utils.visual_pipeline import VisualPipelineProcessor
+from utils.parameter_manager import ParameterManager
+from utils.advanced_algorithms import CenterlineTracer, AlgorithmBenchmark
 
 try:
     from engines.potrace import PotraceEngine
@@ -52,11 +55,13 @@ def main():
     st.sidebar.title("Navigation")
     page = st.sidebar.selectbox(
         "Choose a page:",
-        ["Interactive Tracing", "Engine Comparison", "Batch Processing", "Help"]
+        ["Interactive Tracing", "Pipeline Editor", "Engine Comparison", "Batch Processing", "Help"]
     )
     
     if page == "Interactive Tracing":
         interactive_tracing_page()
+    elif page == "Pipeline Editor":
+        pipeline_editor_page()
     elif page == "Engine Comparison":
         engine_comparison_page()
     elif page == "Batch Processing":
@@ -1676,6 +1681,414 @@ def create_export_package(svg_content, paths, metrics, quality_analysis):
     
     zip_buffer.seek(0)
     return zip_buffer.read()
+
+
+def pipeline_editor_page():
+    """Advanced pipeline editor with visual preprocessing and parameter management."""
+    st.header("🔧 Pipeline Editor")
+    st.markdown("*Advanced preprocessing pipeline with visual step-by-step control*")
+    
+    # Initialize components
+    if 'parameter_manager' not in st.session_state:
+        st.session_state.parameter_manager = ParameterManager()
+    if 'visual_processor' not in st.session_state:
+        st.session_state.visual_processor = VisualPipelineProcessor()
+    
+    pm = st.session_state.parameter_manager
+    vp = st.session_state.visual_processor
+    
+    # Upload image
+    uploaded_file = st.file_uploader(
+        "Upload an image for pipeline editing",
+        type=['png', 'jpg', 'jpeg'],
+        help="Upload your artwork to test the preprocessing pipeline"
+    )
+    
+    if uploaded_file is not None:
+        image = Image.open(uploaded_file)
+        image_array = np.array(image)
+        
+        col1, col2 = st.columns([1, 2])
+        
+        with col1:
+            st.subheader("🖼️ Original Image")
+            st.image(image, caption="Uploaded Image", use_column_width=True)
+            
+            # Image info
+            info = {
+                'size': f"{image.size[0]} × {image.size[1]} pixels",
+                'mode': image.mode,
+                'format': image.format
+            }
+            
+            with st.expander("📊 Image Information"):
+                for key, value in info.items():
+                    st.text(f"{key}: {value}")
+        
+        with col2:
+            st.subheader("⚙️ Pipeline Configuration")
+            
+            # Preset selection
+            presets = pm.get_presets_by_category("Line Art") | pm.get_presets_by_category("Sketches")
+            preset_names = ["Custom"] + list(presets.keys())
+            
+            selected_preset = st.selectbox(
+                "Choose a preset:",
+                preset_names,
+                help="Select a predefined pipeline configuration"
+            )
+            
+            if selected_preset != "Custom":
+                preset = pm.get_preset(selected_preset)
+                if preset:
+                    st.info(f"**{preset.description}**")
+                    st.text(f"Use case: {preset.use_case}")
+                    st.text(f"Difficulty: {preset.difficulty}")
+                    
+                    # Load preset into visual processor
+                    try:
+                        pipeline = pm.create_processing_pipeline(selected_preset)
+                        st.success(f"✅ Loaded {len(pipeline)} pipeline steps")
+                    except Exception as e:
+                        st.error(f"Failed to load preset: {e}")
+                        pipeline = []
+                else:
+                    pipeline = []
+            else:
+                # Custom pipeline builder
+                st.markdown("### 🛠️ Custom Pipeline Builder")
+                pipeline = build_custom_pipeline(pm)
+            
+            # Process pipeline if we have one
+            if pipeline and st.button("🔄 Process Pipeline", type="primary"):
+                with st.spinner("Processing pipeline..."):
+                    try:
+                        visualizations = vp.process_pipeline_visual(image_array, pipeline)
+                        st.session_state.pipeline_visualizations = visualizations
+                        st.session_state.pipeline_processed = True
+                        st.success(f"✅ Pipeline processed: {len(visualizations)} steps")
+                    except Exception as e:
+                        st.error(f"Pipeline processing failed: {e}")
+        
+        # Display pipeline results
+        if st.session_state.get('pipeline_processed') and st.session_state.get('pipeline_visualizations'):
+            display_pipeline_results(st.session_state.pipeline_visualizations, vp)
+    
+    else:
+        # Display available presets and parameter information
+        st.markdown("### 🎯 Available Presets")
+        
+        categories = pm.get_preset_categories()
+        for category in categories:
+            with st.expander(f"📁 {category}"):
+                category_presets = pm.get_presets_by_category(category)
+                for name, preset in category_presets.items():
+                    st.markdown(f"**{name}**")
+                    st.text(f"Description: {preset.description}")
+                    st.text(f"Difficulty: {preset.difficulty}")
+                    st.text(f"Use case: {preset.use_case}")
+                    st.markdown("---")
+        
+        # Show parameter categories
+        st.markdown("### 📋 Parameter Categories")
+        param_categories = pm.get_categories()
+        selected_category = st.selectbox("Explore parameters:", param_categories)
+        
+        if selected_category:
+            category_params = pm.get_parameters_by_category(selected_category)
+            st.markdown(f"#### Parameters in {selected_category}")
+            
+            for name, param in category_params.items():
+                with st.expander(f"📄 {name}"):
+                    st.text(f"Type: {param.parameter_type.value}")
+                    st.text(f"Default: {param.default}")
+                    st.text(f"Description: {param.description}")
+                    if param.tooltip:
+                        st.text(f"Tooltip: {param.tooltip}")
+                    if param.advanced:
+                        st.text("⚠️ Advanced parameter")
+
+
+def build_custom_pipeline(pm):
+    """Build a custom preprocessing pipeline."""
+    st.markdown("#### Add Processing Steps")
+    
+    if 'custom_pipeline' not in st.session_state:
+        st.session_state.custom_pipeline = []
+    
+    # Add step interface
+    with st.expander("➕ Add New Step"):
+        categories = pm.get_categories()
+        step_category = st.selectbox("Step category:", categories)
+        
+        if step_category:
+            # Get category parameters for potential future use
+            category_params = pm.get_parameters_by_category(step_category)
+            
+            # Map categories to operations
+            category_to_operation = {
+                "Noise Reduction": "filter",
+                "Binarization": "threshold", 
+                "Shape Processing": "morphology",
+                "Enhancement": "contrast_enhance",
+                "Image Preparation": "resize"
+            }
+            
+            operation = category_to_operation.get(step_category, "filter")
+            
+            # Build step parameters
+            step_params = {}
+            
+            if operation == "filter":
+                filter_type = st.selectbox("Filter type:", ["gaussian", "bilateral", "median", "non_local_means"])
+                step_params["type"] = filter_type
+                
+                if filter_type == "gaussian":
+                    step_params["sigma"] = st.slider("Sigma:", 0.1, 5.0, 1.0, 0.1)
+                elif filter_type == "bilateral":
+                    step_params["d"] = st.slider("Diameter:", 3, 15, 9, 2)
+                    step_params["sigma_color"] = st.slider("Sigma Color:", 10.0, 150.0, 75.0, 5.0)
+                    step_params["sigma_space"] = st.slider("Sigma Space:", 10.0, 150.0, 75.0, 5.0)
+            
+            elif operation == "threshold":
+                method = st.selectbox("Method:", ["adaptive_gaussian", "adaptive_mean", "otsu"])
+                step_params["method"] = method
+                
+                if "adaptive" in method:
+                    step_params["block_size"] = st.slider("Block size:", 3, 31, 11, 2)
+                    step_params["c"] = st.slider("C value:", -10.0, 10.0, 2.0, 0.5)
+            
+            elif operation == "morphology":
+                morph_op = st.selectbox("Operation:", ["opening", "closing", "gradient", "tophat", "erosion", "dilation"])
+                step_params["operation"] = morph_op
+                step_params["kernel_size"] = st.slider("Kernel size:", 1, 15, 3)
+                step_params["kernel_shape"] = st.selectbox("Kernel shape:", ["ellipse", "rectangle", "cross"])
+            
+            step_name = st.text_input("Step name:", f"{operation}_{len(st.session_state.custom_pipeline)}")
+            step_description = st.text_input("Description:", f"{operation.title()} step")
+            
+            if st.button("➕ Add Step"):
+                from preprocessing.image_prep import ProcessingStep
+                step = ProcessingStep(
+                    name=step_name,
+                    operation=operation,
+                    parameters=step_params,
+                    description=step_description
+                )
+                st.session_state.custom_pipeline.append(step)
+                st.success(f"Added step: {step_name}")
+    
+    # Display current pipeline
+    st.markdown("#### Current Pipeline")
+    if st.session_state.custom_pipeline:
+        for i, step in enumerate(st.session_state.custom_pipeline):
+            col1, col2, col3 = st.columns([3, 1, 1])
+            
+            with col1:
+                st.text(f"{i+1}. {step.name} ({step.operation})")
+                st.caption(step.description)
+            
+            with col2:
+                step.enabled = st.checkbox("Enabled", value=step.enabled, key=f"enable_{i}")
+            
+            with col3:
+                if st.button("🗑️", key=f"delete_{i}"):
+                    st.session_state.custom_pipeline.pop(i)
+                    st.experimental_rerun()
+        
+        # Clear pipeline
+        if st.button("🗑️ Clear Pipeline"):
+            st.session_state.custom_pipeline = []
+            st.experimental_rerun()
+    else:
+        st.info("No steps in pipeline. Add steps above.")
+    
+    return st.session_state.custom_pipeline
+
+
+def display_pipeline_results(visualizations, vp):
+    """Display comprehensive pipeline processing results."""
+    st.markdown("---")
+    st.header("🔍 Pipeline Results")
+    
+    # Pipeline summary
+    summary = vp.get_pipeline_summary()
+    
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("Total Steps", summary.get('total_steps', 0))
+    with col2:
+        st.metric("Processing Time", f"{summary.get('total_time', 0):.3f}s")
+    with col3:
+        st.metric("Quality Steps", len([v for v in visualizations if v.quality_metrics]))
+    with col4:
+        if summary.get('quality_progression'):
+            final_contrast = summary['quality_progression'][-1].get('contrast', 0)
+            st.metric("Final Contrast", f"{final_contrast:.3f}")
+    
+    # Step-by-step visualization
+    st.subheader("📸 Step-by-Step Processing")
+    
+    # Navigation
+    step_names = [f"{i+1}. {viz.step_name}" for i, viz in enumerate(visualizations)]
+    selected_step_idx = st.selectbox("Jump to step:", range(len(step_names)), format_func=lambda x: step_names[x])
+    
+    if 0 <= selected_step_idx < len(visualizations):
+        viz = visualizations[selected_step_idx]
+        
+        # Display step details
+        st.markdown(f"### Step {selected_step_idx + 1}: {viz.step_name}")
+        st.text(f"Description: {viz.description}")
+        st.text(f"Processing time: {viz.processing_time:.4f}s")
+        
+        # Before/After comparison
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.markdown("#### Input")
+            st.image(viz.input_image, caption="Before", use_column_width=True)
+        
+        with col2:
+            st.markdown("#### Output") 
+            st.image(viz.output_image, caption="After", use_column_width=True)
+        
+        # Quality metrics
+        if viz.quality_metrics:
+            st.markdown("#### Quality Metrics")
+            metrics_cols = st.columns(len(viz.quality_metrics))
+            
+            for i, (metric, value) in enumerate(viz.quality_metrics.items()):
+                with metrics_cols[i]:
+                    st.metric(metric.replace('_', ' ').title(), f"{value:.3f}")
+        
+        # Parameters used
+        if viz.parameters:
+            with st.expander("⚙️ Parameters Used"):
+                st.json(viz.parameters)
+    
+    # Quality progression chart
+    if summary.get('quality_progression'):
+        st.subheader("📈 Quality Progression")
+        
+        # Create progression chart
+        import plotly.graph_objects as go
+        
+        steps = [q['step'] for q in summary['quality_progression']]
+        contrast_values = [q.get('contrast', 0) for q in summary['quality_progression']]
+        edge_density = [q.get('edge_density', 0) for q in summary['quality_progression']]
+        
+        fig = go.Figure()
+        
+        fig.add_trace(go.Scatter(
+            x=steps,
+            y=contrast_values,
+            mode='lines+markers',
+            name='Contrast',
+            line=dict(color='blue')
+        ))
+        
+        fig.add_trace(go.Scatter(
+            x=steps,
+            y=edge_density,
+            mode='lines+markers',
+            name='Edge Density',
+            line=dict(color='red'),
+            yaxis='y2'
+        ))
+        
+        fig.update_layout(
+            title="Quality Metrics Progression Through Pipeline",
+            xaxis_title="Processing Steps",
+            yaxis_title="Contrast",
+            yaxis2=dict(
+                title="Edge Density",
+                overlaying='y',
+                side='right'
+            ),
+            hovermode='x unified'
+        )
+        
+        st.plotly_chart(fig, use_container_width=True)
+    
+    # Processing tree visualization
+    tree = vp.get_processing_tree()
+    if tree.get('children'):
+        st.subheader("🌳 Processing Tree")
+        
+        with st.expander("Pipeline Structure"):
+            st.json(tree)
+    
+    # Export pipeline configuration
+    st.subheader("💾 Export Pipeline")
+    
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        if st.button("📋 Export Configuration"):
+            config = vp.export_pipeline_config()
+            st.download_button(
+                "📄 Download Pipeline JSON",
+                data=config,
+                file_name="pipeline_config.json",
+                mime="application/json"
+            )
+    
+    with col2:
+        # Quality analysis
+        if st.button("📊 Generate Quality Report"):
+            quality = vp.get_quality_analysis()
+            if quality:
+                report_lines = ["# Pipeline Quality Analysis Report\n"]
+                
+                if quality.get('step_improvements'):
+                    report_lines.append("## Step-by-Step Improvements\n")
+                    for improvement in quality['step_improvements']:
+                        report_lines.append(f"### {improvement['step']}")
+                        for metric, data in improvement['improvements'].items():
+                            change = data.get('change', 0)
+                            symbol = "↑" if change > 0 else "↓" if change < 0 else "→"
+                            report_lines.append(f"- {metric}: {data['before']:.3f} → {data['after']:.3f} {symbol}")
+                        report_lines.append("")
+                
+                if quality.get('overall_change'):
+                    report_lines.append("## Overall Changes\n")
+                    for metric, data in quality['overall_change'].items():
+                        change_pct = data.get('change_percent', 0)
+                        report_lines.append(f"- {metric}: {change_pct:+.1f}% change")
+                
+                report = "\n".join(report_lines)
+                
+                st.download_button(
+                    "📊 Download Quality Report",
+                    data=report,
+                    file_name="quality_analysis.md",
+                    mime="text/markdown"
+                )
+    
+    with col3:
+        # Advanced tracing on final result
+        if st.button("🎯 Trace Final Result"):
+            final_image = visualizations[-1].output_image
+            
+            # Test with advanced centerline tracer
+            tracer = CenterlineTracer(method='zhang_suen')
+            skeleton = tracer.trace_centerline(final_image)
+            paths = tracer.extract_paths(skeleton, use_skan=False, min_path_length=5)
+            
+            if paths:
+                st.success(f"✅ Traced {len(paths)} paths from processed image")
+                
+                # Quick SVG generation for preview
+                svg_content = generate_svg(paths, stroke_width=0.1)
+                if svg_content:
+                    st.markdown("#### 🎨 Traced Result Preview")
+                    display_svg_preview_enhanced(svg_content, height=300)
+                    
+                    # Save for later use
+                    st.session_state.traced_paths = paths
+                    st.session_state.traced_svg = svg_content
+            else:
+                st.warning("No paths traced from processed image")
 
 
 def help_page():
